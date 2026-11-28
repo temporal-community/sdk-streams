@@ -84,7 +84,7 @@ async def test_the_four_calls_cross_the_boundary(redis: Redis):
     described = await store.describe_stream(DescribeStreamRequest(stream_id="s"))
     assert described == DescribeStreamResponse(last_offset=appended.last_offset)
     rest = await store.read_records(
-        ReadRecordsRequest(stream_id="s", from_offset=first.offset)
+        ReadRecordsRequest(stream_id="s", after_offset=first.offset)
     )
     second = StreamRecord(
         producer=activity(1), body=body(b"b").body, offset=appended.last_offset
@@ -128,12 +128,12 @@ async def test_a_refusal_keeps_its_reason(redis: Redis):
         stream_id="s", producer=CLIENT, records=[body(b"c")] * 1001
     )
     await store.append_records(many, request_id="")
-    high = ReadRecordsRequest(stream_id="s", from_offset=b"\xff" * 16)
+    high = ReadRecordsRequest(stream_id="s", after_offset=b"\xff" * 16)
     assert (
         await refused(store.read_records(high))
         == reasons.STREAM_ERROR_REASON_OFFSET_TOO_HIGH
     )
-    short = ReadRecordsRequest(stream_id="s", from_offset=b"12345")
+    short = ReadRecordsRequest(stream_id="s", after_offset=b"12345")
     assert (
         await refused(store.read_records(short))
         == reasons.STREAM_ERROR_REASON_INVALID_ARGUMENT

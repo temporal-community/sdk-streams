@@ -189,14 +189,14 @@ impl ToRedisArgs for AppendArgs<'_> {
 }
 
 pub(crate) struct ReadArgs {
-    pub(crate) from: EntryId,
+    pub(crate) after: EntryId,
     pub(crate) max_records: usize,
     pub(crate) max_bytes: usize,
 }
 
 impl ToRedisArgs for ReadArgs {
     fn write_redis_args<W: ?Sized + RedisWrite>(&self, out: &mut W) {
-        self.from.write_redis_args(out);
+        self.after.write_redis_args(out);
         self.max_records.write_redis_args(out);
         self.max_bytes.write_redis_args(out);
     }

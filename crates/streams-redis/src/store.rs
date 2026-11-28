@@ -152,8 +152,8 @@ impl RedisStore {
 
     async fn read(&self, request: ReadRecordsRequest) -> Result<ReadRecordsResponse, ReadError> {
         // The form of an offset is the Store's own, so the runtime can't check it.
-        let from = EntryId::try_from(&request.from_offset[..]).map_err(|error| {
-            RedisStoreError::Invalid(format!("The from_offset of the read is wrong: {error}"))
+        let after = EntryId::try_from(&request.after_offset[..]).map_err(|error| {
+            RedisStoreError::Invalid(format!("The after_offset of the read is wrong: {error}"))
         })?;
         let negative =
             |field: &str| RedisStoreError::Invalid(format!("The {field} of the read is negative"));
@@ -173,7 +173,7 @@ impl RedisStore {
         let deadline = Instant::now().checked_add(wait);
         let keys = self.keys(&request.stream_id)?;
         let args = ReadArgs {
-            from,
+            after,
             max_records,
             max_bytes,
         };
@@ -181,7 +181,7 @@ impl RedisStore {
         loop {
             let answer: Page = self.run(&call).await?;
             let expires_in = answer.expires_in;
-            let page = page(answer, &request.from_offset, max_bytes);
+            let page = page(answer, &request.after_offset, max_bytes);
             let late = deadline.is_some_and(|deadline| deadline <= Instant::now());
             if !page.records.is_empty() || late {
                 return Ok(page);
@@ -193,7 +193,7 @@ impl RedisStore {
                 (deadline, expiry) => deadline.or(expiry),
             };
             let conns = self.conns().await?;
-            conns.wait_for_entry(&keys, from, until).await?;
+            conns.wait_for_entry(&keys, after, until).await?;
         }
     }
 
@@ -211,7 +211,7 @@ impl RedisStore {
 }
 
 // Lua cannot measure encoded Records. Apply the exact byte limit after restoring each Producer.
-fn page(page: Page, from_offset: &[u8], max_bytes: usize) -> ReadRecordsResponse {
+fn page(page: Page, after_offset: &[u8], max_bytes: usize) -> ReadRecordsResponse {
     let mut producer = page.earlier;
     let mut records = Vec::with_capacity(page.entries.len());
     let mut bytes = 0;
@@ -231,7 +231,7 @@ fn page(page: Page, from_offset: &[u8], max_bytes: usize) -> ReadRecordsResponse
     ReadRecordsResponse {
         last_offset: match records.last() {
             Some(record) => record.offset.clone(),
-            None => from_offset.to_vec(),
+            None => after_offset.to_vec(),
         },
         records,
     }
