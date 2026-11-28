@@ -131,7 +131,7 @@ The byte count includes each Record's encoded message envelope.
 Lua limits bytes read from Redis. Rust then applies the exact encoded size limit.
 
 Each Record retains its append Producer. A page's `last_offset` is its last Record's offset,
-or the request's `from_offset` when empty. A malformed offset returns `INVALID_ARGUMENT`.
+or the request's `after_offset` when empty. A malformed offset returns `INVALID_ARGUMENT`.
 An offset above `newest` returns `OFFSET_TOO_HIGH`.
 
 A waiting read ends at its deadline or Stream expiry. Expiry returns `EXPIRED`.
