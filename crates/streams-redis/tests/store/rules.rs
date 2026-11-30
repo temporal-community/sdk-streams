@@ -559,12 +559,11 @@ impl<C: ConnectionLike> Run<C> {
                 ..Default::default()
             };
             let page = self.stores[0].runtime.read_records(request).await.unwrap();
-            let ended = page.records.is_empty();
-            records.extend(page.records);
-            after = page.last_offset;
-            if ended {
+            let Some(last) = page.records.last() else {
                 break;
-            }
+            };
+            after = last.offset.clone();
+            records.extend(page.records);
         }
         let kept = known.records.iter().filter(|r| r.offset > known.lost);
         let kept: Vec<_> = kept.cloned().collect();
@@ -591,14 +590,7 @@ fn page(known: &Known, request: &ReadRecordsRequest) -> ReadRecordsResponse {
         }
         records.push(record.clone());
     }
-    let last_offset = match records.last() {
-        Some(record) => record.offset.clone(),
-        None => request.after_offset.clone(),
-    };
-    ReadRecordsResponse {
-        last_offset,
-        records,
-    }
+    ReadRecordsResponse { records }
 }
 
 /// Returns the read that the runtime gives the Store for an SDK read, which has only the id.

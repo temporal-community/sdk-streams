@@ -181,7 +181,7 @@ impl RedisStore {
         loop {
             let answer: Page = self.run(&call).await?;
             let expires_in = answer.expires_in;
-            let page = page(answer, &request.after_offset, max_bytes);
+            let page = page(answer, max_bytes);
             let late = deadline.is_some_and(|deadline| deadline <= Instant::now());
             if !page.records.is_empty() || late {
                 return Ok(page);
@@ -211,7 +211,7 @@ impl RedisStore {
 }
 
 // Lua cannot measure encoded Records. Apply the exact byte limit after restoring each Producer.
-fn page(page: Page, after_offset: &[u8], max_bytes: usize) -> ReadRecordsResponse {
+fn page(page: Page, max_bytes: usize) -> ReadRecordsResponse {
     let mut producer = page.earlier;
     let mut records = Vec::with_capacity(page.entries.len());
     let mut bytes = 0;
@@ -228,13 +228,7 @@ fn page(page: Page, after_offset: &[u8], max_bytes: usize) -> ReadRecordsRespons
         }
         records.push(record);
     }
-    ReadRecordsResponse {
-        last_offset: match records.last() {
-            Some(record) => record.offset.clone(),
-            None => after_offset.to_vec(),
-        },
-        records,
-    }
+    ReadRecordsResponse { records }
 }
 
 impl StreamStore for RedisStore {

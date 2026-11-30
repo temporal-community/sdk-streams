@@ -56,7 +56,6 @@ pub(crate) fn page(offset: &[u8], data: &[u8]) -> ReadRecordsResponse {
             body: record(data).body,
             offset: offset.to_vec(),
         }],
-        last_offset: offset.to_vec(),
     }
 }
 
@@ -176,7 +175,7 @@ async fn a_read_with_no_limits_gets_a_page_of_the_default_size() {
         store.append_no_id(append("many", &records)).await.unwrap();
     }
     let first = store.read_records(read("many", &[])).await.unwrap();
-    let rest = store.read_records(read("many", &first.last_offset));
+    let rest = store.read_records(read("many", &first.records.last().unwrap().offset));
     let rest = rest.await.unwrap();
     assert_eq!((first.records.len(), rest.records.len()), (1000, 100));
     for (at, record) in first.records.iter().chain(&rest.records).enumerate() {

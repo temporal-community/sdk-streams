@@ -113,11 +113,7 @@ async fn run_roles(producer: &StreamRuntime, reader: &Arc<StreamRuntime>, blocks
     assert_eq!(described.last_offset, first.last_offset);
     // A read with no wait, which runs only the script.
     let rest = reader.read_records(read("s", &first.last_offset)).await;
-    let empty = ReadRecordsResponse {
-        records: Vec::new(),
-        last_offset: first.last_offset,
-    };
-    assert_eq!(rest, Ok(empty));
+    assert_eq!(rest, Ok(ReadRecordsResponse::default()));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -104,7 +104,7 @@ class Side:
             (record.producer, record.body, self.rank(stream_id, record.offset))
             for record in page.records
         ]
-        return ("page", records, self.rank(stream_id, page.last_offset))
+        return ("page", records)
 
 
 def producer(rng: random.Random) -> Producer:
