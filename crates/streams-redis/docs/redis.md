@@ -75,14 +75,15 @@ Unsigned byte order matches Record order. The Store never trims or changes entri
 
 ## Producers and resends
 
-Each Workflow run, Activity or client writer is a separate Producer.
+Workflow Task retries share a Producer. Tasks after a completed task use another Producer.
+Each Activity or client writer is a separate Producer.
 The `producer_key` function in `temporalio-streams` encodes its kind and ids.
 The Redis hash field contains that key unchanged.
 
 1. The kind's proto field number, one byte.
 2. Each id in proto field order. Each has a four-byte big-endian length followed by its bytes.
-   Text uses UTF-8. A nonzero Activity scheduled event id uses eight big-endian bytes.
-   Zero scheduled event ids are omitted.
+   Text uses UTF-8. Numeric ids use eight big-endian bytes.
+   Workflow task ids include zero. Zero Activity scheduled event ids are omitted.
 
 The value starts with the newest attempt key, 28 bytes, compared as unsigned bytes.
 Remembered batches follow, newest first. Each uses 40 bytes.
@@ -102,6 +103,7 @@ The writing Store keeps its configured `resend_window`, which defaults to 16 bat
 A forgotten request can write again. This also applies when the Redis cluster client retries a lost response.
 The stored attempt only increases, with fencing enabled or disabled.
 Producer fields remain until Stream expiry. Their count is not bounded.
+Each Workflow Task that writes adds producer state, even within the same run.
 
 A create checks expiry before its request key and conflict policy.
 The original request returns `created = true`. Another request with `USE_EXISTING` returns false.
