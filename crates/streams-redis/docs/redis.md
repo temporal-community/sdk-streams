@@ -76,7 +76,7 @@ Unsigned byte order matches Record order. The Store never trims or changes entri
 ## Producers and resends
 
 Workflow Task retries share a Producer. Tasks after a completed task use another Producer.
-A Local Activity keeps its original scheduling task id and Activity id across retries.
+A Local Activity keeps its Activity id and the seq of its first schedule across retries.
 Each Activity or client writer is a separate Producer.
 The `producer_key` function in `temporalio-streams` encodes its kind and ids.
 The Redis hash field contains that key unchanged.

@@ -45,7 +45,7 @@ See the [operator guide](crates/streams-redis/docs/redis.md) for access, persist
 ## Building
 
 - `temporalio-streams` is unreleased. Run
-  `SDK_RUST_REF=moe/streams-crate-types scripts/patch-sdk-rust.sh` before building.
+  `SDK_RUST_REF=moe/streams-direct scripts/patch-sdk-rust.sh` before building.
   Use `SDK_RUST_PATH` for a local `sdk-rust` checkout.
 - A bridge that builds sdk-rust from its `sdk-core` submodule patches `temporalio-common` and
   `temporalio-streams` to those copies in `[patch.crates-io]`, so that each type exists once.

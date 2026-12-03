@@ -12,7 +12,7 @@ The package needs the SDK's unreleased `StreamStore` API. A published `temporali
 provide it yet. Install Rust and `protoc`, then use the SDK branch below from the repository root.
 
 ```sh
-SDK_RUST_REF=moe/streams-crate-types scripts/patch-sdk-rust.sh
+SDK_RUST_REF=moe/streams-direct scripts/patch-sdk-rust.sh
 pip install "temporalio @ git+https://github.com/temporalio/sdk-python@moe/streams-api"
 pip install ./python
 ```

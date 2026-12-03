@@ -630,7 +630,7 @@ fn writer_of(producer: &Producer) -> (WriterId, AttemptKey) {
     let mut ids: Vec<_> = ids.into_iter().cloned().collect();
     match &producer.kind {
         Some(Kind::Workflow(of)) => ids.push(of.workflow_task_id.to_string()),
-        Some(Kind::LocalActivity(of)) => ids.push(of.workflow_task_id.to_string()),
+        Some(Kind::LocalActivity(of)) => ids.push(of.seq.to_string()),
         _ => {}
     }
     ((kind, ids), attempt_key(producer.kind.as_ref()))
@@ -671,7 +671,7 @@ fn producer(rng: &mut Rng) -> Producer {
             workflow_id,
             run_id,
             activity_id,
-            workflow_task_id: rng.below(2) as i64,
+            seq: rng.below(2) as u32,
             attempt: Some(LocalActivityAttempt {
                 task: Some(task(rng)),
                 attempt: rng.pick(&[1, 256]),
