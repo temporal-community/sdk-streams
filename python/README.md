@@ -23,7 +23,8 @@ package, set its `temporalio` lower bound to the first SDK release with Stream s
 ## Use
 
 ```python
-from temporalio.client import Client, StreamConfig
+from temporalio.client import Client
+from temporalio.streams import StreamConfig
 from temporalio_streams_redis import RedisStreamStore
 
 client = await Client.connect(
@@ -57,6 +58,9 @@ The URL sets the credentials and TLS. A Redis key has no Temporal namespace, so 
 namespace its own `key_prefix`. A Stream keeps the `retention` of the Store that created it.
 `crates/streams-redis/docs/redis.md` describes what the Store keeps in Redis, and the access that
 its Redis user needs.
+
+Keep Records for as long as Workflow History can replay them, including after a reset.
+Set `retention` to cover that period. Expired Records cannot be recovered for replay.
 
 ## Checks
 

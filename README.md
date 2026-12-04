@@ -42,6 +42,9 @@ Counts must be positive. `retention` and `wait.timeout` must be at least 1 ms.
 `response_timeout` must be positive. A Stream keeps its original retention.
 See the [operator guide](crates/streams-redis/docs/redis.md) for access, persistence and storage.
 
+Keep Records for as long as Workflow History can replay them, including after a reset.
+Set `retention` to cover that period. Expired Records cannot be recovered for replay.
+
 ## Building
 
 - `temporalio-streams` is unreleased. Run

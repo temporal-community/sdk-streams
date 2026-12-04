@@ -33,8 +33,8 @@ from temporalio.api.streamservice.v1 import (
     ReadRecordsRequest,
     ReadRecordsResponse,
 )
-from temporalio.client import StreamStore
 from temporalio.exceptions import StreamError
+from temporalio.streams import StreamStore
 from temporalio.testing import MemoryStreamStore
 
 from temporalio_streams_redis import RedisStreamStore

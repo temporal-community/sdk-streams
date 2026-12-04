@@ -3,7 +3,8 @@
 A client takes the Store in its Stream config, and the Workers of that client use the
 same Store::
 
-    from temporalio.client import Client, StreamConfig
+    from temporalio.client import Client
+    from temporalio.streams import StreamConfig
     from temporalio_streams_redis import RedisStreamStore
 
     client = await Client.connect(
