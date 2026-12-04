@@ -13,7 +13,7 @@ provide it yet. Install Rust and `protoc`, then use the SDK branch below from th
 
 ```sh
 SDK_RUST_REF=moe/streams-direct scripts/patch-sdk-rust.sh
-pip install "temporalio @ git+https://github.com/temporalio/sdk-python@moe/streams-api"
+pip install "temporalio @ git+https://github.com/temporalio/sdk-python@moe/streams-workflow-reads"
 pip install ./python
 ```
 
@@ -80,7 +80,7 @@ code, so those calls are checked twice.
 cd python
 uv venv
 uv pip install --group dev \
-  "temporalio @ git+https://github.com/temporalio/sdk-python@moe/streams-api"
+  "temporalio @ git+https://github.com/temporalio/sdk-python@moe/streams-workflow-reads"
 uv run --no-sync maturin develop
 uv run --no-sync pytest
 ```

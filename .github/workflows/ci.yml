@@ -81,7 +81,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # The SDK that has Streams, until a release of it does.
-      TEMPORALIO: temporalio @ git+https://github.com/temporalio/sdk-python@moe/streams-api
+      TEMPORALIO: temporalio @ git+https://github.com/temporalio/sdk-python@moe/streams-workflow-reads
     defaults:
       run:
         working-directory: python
