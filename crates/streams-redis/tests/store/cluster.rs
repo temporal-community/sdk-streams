@@ -99,7 +99,7 @@ async fn a_cluster_resend_of_one_call_writes_once() {
         .iter()
         .map(|record| record.body.clone().unwrap().data);
     assert_eq!(bodies.collect::<Vec<_>>(), [b"a", b"b"]);
-    assert_eq!(all.last_offset, appended.last_offset);
+    assert_eq!(all.records.last().unwrap().offset, appended.last_offset);
 }
 
 async fn cluster_command(node: &Redis, args: &[&str]) -> String {
@@ -222,7 +222,7 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     let third = store.append_no_id(append("s", &[b"c"])).await.unwrap();
     let all = store.read_records(read("s", &[])).await.unwrap();
     assert_eq!(all.records.len(), 3);
-    assert_eq!(all.last_offset, third.last_offset);
+    assert_eq!(all.records.last().unwrap().offset, third.last_offset);
     // A read that waits can't block while the slot migrates, so it polls and still gets a Record.
     let request = waiting("s", &third.last_offset, 60);
     let reader = store.clone();

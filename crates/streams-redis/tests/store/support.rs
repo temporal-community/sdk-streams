@@ -354,10 +354,10 @@ pub(crate) fn append(stream_id: &str, records: &[&[u8]]) -> AppendRecordsRequest
     }
 }
 
-pub(crate) fn read(stream_id: &str, from_offset: &[u8]) -> ReadRecordsRequest {
+pub(crate) fn read(stream_id: &str, after_offset: &[u8]) -> ReadRecordsRequest {
     ReadRecordsRequest {
         r#ref: stream_ref(stream_id),
-        from_offset: from_offset.to_vec(),
+        after_offset: after_offset.to_vec(),
         ..Default::default()
     }
 }

@@ -11,9 +11,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The branch of sdk-rust that adds `temporalio-streams`, until a release has the crate.
+  # The branch of sdk-rust whose `temporalio-streams` matches the Python SDK below, until a
+  # release has the crate.
   SDK_RUST_GIT: https://github.com/temporalio/sdk-rust
-  SDK_RUST_REF: moe/streams-crate-types
+  SDK_RUST_REF: moe/streams-direct
 
 jobs:
   lint:
@@ -80,7 +81,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # The SDK that has Streams, until a release of it does.
-      TEMPORALIO: temporalio @ git+https://github.com/temporalio/sdk-python@moe/streams-api
+      TEMPORALIO: temporalio @ git+https://github.com/temporalio/sdk-python@moe/streams-workflow-reads
     defaults:
       run:
         working-directory: python

@@ -33,8 +33,8 @@ from temporalio.api.streamservice.v1 import (
     ReadRecordsRequest,
     ReadRecordsResponse,
 )
-from temporalio.client import StreamStore
 from temporalio.exceptions import StreamError
+from temporalio.streams import StreamStore
 from temporalio.testing import MemoryStreamStore
 
 from temporalio_streams_redis import RedisStreamStore
@@ -67,7 +67,7 @@ class Side:
         newest = offsets[-1]
         return (int.from_bytes(newest) + 1).to_bytes(len(newest))
 
-    async def answer(self, call: Message, request_id: str, from_rank: int) -> Any:
+    async def answer(self, call: Message, request_id: str, after_rank: int) -> Any:
         """Send a call, and return its answer in a form that both Stores share."""
         try:
             if isinstance(call, CreateStreamRequest):
@@ -82,7 +82,7 @@ class Side:
             assert isinstance(call, ReadRecordsRequest)
             read = ReadRecordsRequest()
             read.CopyFrom(call)
-            read.from_offset = self.offset(call.stream_id, from_rank)
+            read.after_offset = self.offset(call.stream_id, after_rank)
             return self._page(call.stream_id, await self.store.read_records(read))
         except StreamError as err:
             return err.reason
@@ -104,7 +104,7 @@ class Side:
             (record.producer, record.body, self.rank(stream_id, record.offset))
             for record in page.records
         ]
-        return ("page", records, self.rank(stream_id, page.last_offset))
+        return ("page", records)
 
 
 def producer(rng: random.Random) -> Producer:
@@ -170,7 +170,7 @@ class Calls:
 
     def next(self, records: dict[str, int]) -> tuple[Message, str, int]:
         """Return a call, the request id of a create or an append, and for a read the
-        place of the offset that it reads from.
+        place of the offset that it reads after.
         """
         rng = self.rng
         stream_id = rng.choice(STREAMS)
@@ -189,9 +189,9 @@ class Calls:
             return DescribeStreamRequest(stream_id=stream_id), "", 0
         known = records.get(stream_id, 0)
         # A place of a Record, the start, or the place after the newest Record.
-        from_rank = rng.randrange(known + 2) if known else 0
+        after_rank = rng.randrange(known + 2) if known else 0
         read = ReadRecordsRequest(stream_id=stream_id, max_records=rng.randrange(6))
-        return read, "", from_rank
+        return read, "", after_rank
 
     def _append(self, stream_id: str) -> tuple[AppendRecordsRequest, str]:
         rng = self.rng
@@ -230,11 +230,11 @@ async def test_the_redis_store_answers_as_the_memory_store(redis: Redis, fence: 
             records = {
                 stream: len(found) for stream, found in redis_side.offsets.items()
             }
-            call, request_id, from_rank = calls.next(records)
-            on_redis = await redis_side.answer(call, request_id, from_rank)
-            in_memory = await memory_side.answer(call, request_id, from_rank)
+            call, request_id, after_rank = calls.next(records)
+            on_redis = await redis_side.answer(call, request_id, after_rank)
+            in_memory = await memory_side.answer(call, request_id, after_rank)
             note = (
                 f"seed {seed}, fence {fence}, step {step}, request id {request_id!r}, "
-                f"from place {from_rank}"
+                f"after place {after_rank}"
             )
             assert on_redis == in_memory, f"{note}\n{type(call).__name__}\n{call}"

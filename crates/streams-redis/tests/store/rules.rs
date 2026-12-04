@@ -245,9 +245,9 @@ impl<C: ConnectionLike> Run<C> {
             66..68 => Call::LoseLog(stream_id),
             68..70 => Call::StepClockBack(stream_id),
             _ => {
-                let from_offset = self.next_from(&stream_id);
+                let after_offset = self.next_after(&stream_id);
                 let after = self.known[&stream_id].records.iter();
-                let after = after.filter(|record| record.offset > from_offset);
+                let after = after.filter(|record| record.offset > after_offset);
                 let max_bytes = match self.rng.below(10) {
                     0..2 => 1 + self.rng.below(300),
                     // The size of the next Records, so the limit is where a Record ends, or one
@@ -260,7 +260,7 @@ impl<C: ConnectionLike> Run<C> {
                     _ => 0,
                 };
                 Call::Read(ReadRecordsRequest {
-                    from_offset,
+                    after_offset,
                     max_records: self.rng.below(6) as i32,
                     max_bytes: max_bytes as i64,
                     wait: None,
@@ -315,7 +315,7 @@ impl<C: ConnectionLike> Run<C> {
         append
     }
 
-    fn next_from(&mut self, stream_id: &str) -> Vec<u8> {
+    fn next_after(&mut self, stream_id: &str) -> Vec<u8> {
         let known = &self.known[stream_id];
         let newest = known.newest();
         // An offset of this Store is the `<ms>` and the `<seq>` of an entry id, 8 bytes each.
@@ -452,17 +452,17 @@ impl<C: ConnectionLike> Run<C> {
             }
             Call::Read(request) => {
                 let known = &self.known[id_of(request.r#ref.as_ref())];
-                let from = &request.from_offset;
-                if !from.is_empty() && from.len() != 16 {
+                let after = &request.after_offset;
+                if !after.is_empty() && after.len() != 16 {
                     return refused(StreamErrorReason::InvalidArgument);
                 }
                 if known.created_by.is_none() {
                     return refused(StreamErrorReason::NotFound);
                 }
-                if *from > known.newest() {
+                if *after > known.newest() {
                     return refused(StreamErrorReason::OffsetTooHigh);
                 }
-                if *from < known.lost {
+                if *after < known.lost {
                     return refused(StreamErrorReason::Expired);
                 }
                 Expected::Unchanged(Answer::Page(page(known, request)))
@@ -549,22 +549,21 @@ impl<C: ConnectionLike> Run<C> {
         if known.created_by.is_none() {
             return;
         }
-        let mut from = known.lost.clone();
+        let mut after = known.lost.clone();
         let mut records = Vec::new();
         loop {
             let request = ReadRecordsRequest {
                 r#ref: crate::support::stream_ref(stream_id),
-                from_offset: from,
+                after_offset: after,
                 max_records: self.rng.below(5) as i32,
                 ..Default::default()
             };
             let page = self.stores[0].runtime.read_records(request).await.unwrap();
-            let ended = page.records.is_empty();
-            records.extend(page.records);
-            from = page.last_offset;
-            if ended {
+            let Some(last) = page.records.last() else {
                 break;
-            }
+            };
+            after = last.offset.clone();
+            records.extend(page.records);
         }
         let kept = known.records.iter().filter(|r| r.offset > known.lost);
         let kept: Vec<_> = kept.cloned().collect();
@@ -572,13 +571,12 @@ impl<C: ConnectionLike> Run<C> {
     }
 }
 
-/// Returns the page that a read gets, with the Records after its `from_offset` up to its limits.
 /// The runtime counts a Record as the page encodes it, and it always keeps the first one.
 fn page(known: &Known, request: &ReadRecordsRequest) -> ReadRecordsResponse {
     let after = known
         .records
         .iter()
-        .filter(|r| r.offset > request.from_offset);
+        .filter(|r| r.offset > request.after_offset);
     let max_records = match request.max_records {
         0 => usize::MAX,
         max => max as usize,
@@ -592,21 +590,14 @@ fn page(known: &Known, request: &ReadRecordsRequest) -> ReadRecordsResponse {
         }
         records.push(record.clone());
     }
-    let last_offset = match records.last() {
-        Some(record) => record.offset.clone(),
-        None => request.from_offset.clone(),
-    };
-    ReadRecordsResponse {
-        last_offset,
-        records,
-    }
+    ReadRecordsResponse { records }
 }
 
 /// Returns the read that the runtime gives the Store for an SDK read, which has only the id.
 fn store_read(request: &ReadRecordsRequest) -> proto::ReadRecordsRequest {
     proto::ReadRecordsRequest {
         stream_id: id_of(request.r#ref.as_ref()).to_string(),
-        from_offset: request.from_offset.clone(),
+        after_offset: request.after_offset.clone(),
         max_records: request.max_records,
         max_bytes: request.max_bytes,
         wait: request.wait,
@@ -636,7 +627,12 @@ fn writer_of(producer: &Producer) -> (WriterId, AttemptKey) {
         Kind::StandaloneActivity(of) => (4, vec![&of.namespace, &of.activity_id, &of.run_id]),
         Kind::Client(of) => (5, vec![&of.namespace, &of.id]),
     };
-    let ids = ids.into_iter().cloned().collect();
+    let mut ids: Vec<_> = ids.into_iter().cloned().collect();
+    match &producer.kind {
+        Some(Kind::Workflow(of)) => ids.push(of.workflow_task_id.to_string()),
+        Some(Kind::LocalActivity(of)) => ids.push(of.seq.to_string()),
+        _ => {}
+    }
     ((kind, ids), attempt_key(producer.kind.as_ref()))
 }
 
@@ -667,6 +663,7 @@ fn producer(rng: &mut Rng) -> Producer {
             namespace,
             workflow_id,
             run_id,
+            workflow_task_id: rng.below(2) as i64,
             attempt: Some(task(rng)),
         }),
         1 => Kind::LocalActivity(LocalActivityProducer {
@@ -674,6 +671,7 @@ fn producer(rng: &mut Rng) -> Producer {
             workflow_id,
             run_id,
             activity_id,
+            seq: rng.below(2) as u32,
             attempt: Some(LocalActivityAttempt {
                 task: Some(task(rng)),
                 attempt: rng.pick(&[1, 256]),

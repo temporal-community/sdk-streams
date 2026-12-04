@@ -7,13 +7,13 @@ from datetime import timedelta
 import pytest
 from conftest import Redis, free_port
 from temporalio import activity, workflow
-from temporalio.client import StreamConfig
 from temporalio.nexus.system.stream_service import (
     ProducerKindWorkflow,
     ProducerKindWorkflowActivity,
     StreamRecord,
     StreamRef,
 )
+from temporalio.streams import StreamConfig
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 
