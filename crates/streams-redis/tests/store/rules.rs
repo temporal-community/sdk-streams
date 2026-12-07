@@ -631,15 +631,18 @@ fn writer_of(producer: &Producer) -> (WriterId, AttemptKey) {
     match &producer.kind {
         Some(Kind::Workflow(of)) => ids.push(of.workflow_task_id.to_string()),
         Some(Kind::LocalActivity(of)) => ids.push(of.seq.to_string()),
+        Some(Kind::WorkflowActivity(of)) if of.scheduled_event_id != 0 => {
+            ids.push(of.scheduled_event_id.to_string())
+        }
         _ => {}
     }
     ((kind, ids), attempt_key(producer.kind.as_ref()))
 }
 
 /// Returns a Producer of one of the five kinds, with one of two run ids and a random attempt.
-/// The two kinds of Activity that a Workflow runs have equal ids, and so have a Workflow and a
-/// Standalone Activity, so only the kind tells their Producers apart. The numbers of an attempt
-/// have bytes on both sides of 0x80 and of a byte's end, where a wrong byte order shows.
+/// A Local Activity with the seq 1 and a Workflow Activity with the scheduled event id 1 have
+/// equal ids, so only the kind tells their Producers apart. The numbers of an attempt have bytes
+/// on both sides of 0x80 and of a byte's end, where a wrong byte order shows.
 fn producer(rng: &mut Rng) -> Producer {
     let namespace = "ns".to_string();
     let (workflow_id, activity_id) = ("w".to_string(), "a".to_string());
@@ -682,12 +685,12 @@ fn producer(rng: &mut Rng) -> Producer {
             workflow_id,
             run_id,
             activity_id,
-            scheduled_event_id: 0,
+            scheduled_event_id: rng.below(2) as i64,
             attempt: activity(rng),
         }),
         3 => Kind::StandaloneActivity(StandaloneActivityProducer {
             namespace,
-            activity_id: workflow_id,
+            activity_id,
             run_id,
             attempt: activity(rng),
         }),
