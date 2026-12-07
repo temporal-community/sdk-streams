@@ -68,7 +68,9 @@ class RedisStreamStore(temporalio.streams.StreamStore):
             retention: How long a Stream stays after its create or the last
                 append that wrote a batch, 7 days by default. The Stream then
                 expires. A Stream keeps the retention of the Store that created it.
-                Keep Records while Workflow History can replay them.
+                A replay reads the Records again, so set it to cover the time from
+                the last append until the History of each Workflow that reads the
+                Stream is deleted.
             fence: Whether the Store refuses a write from an earlier attempt of a
                 Producer, with ``STREAM_ERROR_REASON_FENCED``, once a later
                 attempt of it has written to the Stream. A remembered resend

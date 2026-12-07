@@ -59,8 +59,10 @@ namespace its own `key_prefix`. A Stream keeps the `retention` of the Store that
 `crates/streams-redis/docs/redis.md` describes what the Store keeps in Redis, and the access that
 its Redis user needs.
 
-Keep Records for as long as Workflow History can replay them, including after a reset.
-Set `retention` to cover that period. Expired Records cannot be recovered for replay.
+A Workflow that reads a Stream reads the same Records again each time it replays, also after a
+reset. Retention starts at the create, and only an append that writes a batch restarts it. A read
+doesn't. So set `retention` to cover the time from the last append until the History of
+each Workflow that reads the Stream is deleted. Expired Records cannot be recovered for replay.
 
 ## Checks
 

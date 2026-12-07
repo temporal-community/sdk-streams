@@ -42,8 +42,10 @@ Counts must be positive. `retention` and `wait.timeout` must be at least 1 ms.
 `response_timeout` must be positive. A Stream keeps its original retention.
 See the [operator guide](crates/streams-redis/docs/redis.md) for access, persistence and storage.
 
-Keep Records for as long as Workflow History can replay them, including after a reset.
-Set `retention` to cover that period. Expired Records cannot be recovered for replay.
+A Workflow that reads a Stream reads the same Records again each time it replays, also after a
+reset. Retention starts at the create, and only an append that writes a batch restarts it. A read
+doesn't. So set `retention` to cover the time from the last append until the History of
+each Workflow that reads the Stream is deleted. Expired Records cannot be recovered for replay.
 
 ## Building
 
