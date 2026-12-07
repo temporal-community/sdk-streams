@@ -47,9 +47,10 @@ Set `retention` to cover that period. Expired Records cannot be recovered for re
 
 ## Building
 
-- `temporalio-streams` is unreleased. Run
-  `SDK_RUST_REF=moe/streams-direct scripts/patch-sdk-rust.sh` before building.
-  Use `SDK_RUST_PATH` for a local `sdk-rust` checkout.
+- `temporalio-streams` is unreleased. Before building, run
+  `SDK_RUST_REF=902ffaa666070900a9a950090fb21c50d7f24104 scripts/patch-sdk-rust.sh`.
+  That is the commit of sdk-rust `main` that CI uses. Use `SDK_RUST_PATH` for a local `sdk-rust`
+  checkout.
 - A bridge that builds sdk-rust from its `sdk-core` submodule patches `temporalio-common` and
   `temporalio-streams` to those copies in `[patch.crates-io]`, so that each type exists once.
 - A FIPS build uses `default-features = false` and the `fips` feature. The default feature links
