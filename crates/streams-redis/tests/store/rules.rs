@@ -31,7 +31,9 @@ use temporalio_streams_redis::{Fence, RedisStore, RedisStoreOptions, WaitForRepl
 /// The batches that a Store of a run remembers for a Producer. They're few, so that a seed passes
 /// the edge of a window often.
 const WINDOWS: [usize; 2] = [2, 3];
-const STEPS: usize = 120;
+/// The calls of one seed. All the Producers share them, so more Producers need more calls for a
+/// seed to pass the edge of a window as often.
+const STEPS: usize = 160;
 const STREAMS: [&str; 2] = ["a}{%é", "b"];
 
 #[tokio::test(flavor = "multi_thread")]
