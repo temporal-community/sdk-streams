@@ -41,7 +41,9 @@ from temporalio_streams_redis import RedisStreamStore
 
 # The batches that a Store remembers for a Producer. It's small, so a seed passes its edge.
 WINDOW = 3
-STEPS = 150
+# The calls of one seed. All the Producers share them, so more Producers need more
+# calls for a seed to pass the edge of the window as often.
+STEPS = 200
 STREAMS = ("a", "b")
 
 
@@ -110,9 +112,12 @@ class Side:
 def producer(rng: random.Random) -> Producer:
     """Return the Producer of one of the five kinds, with a random attempt.
 
-    The test has one Producer of each kind, so each one sends more batches than a Store
-    remembers. The two kinds of Activity that a Workflow runs have equal ids, and so have a
-    Workflow and a Standalone Activity, so only the kind tells their Producers apart.
+    The test has few Producers, so many of them send more batches than a Store
+    remembers. A Workflow Task id, a Local Activity seq and a scheduled event id
+    are 0 or 1. Each Store builds its own Producer key, so they must agree on
+    Producers that differ only in one of these ids. A Local Activity with the seq 1
+    and a Workflow Activity with the scheduled event id 1 have equal ids, so only
+    the kind tells their Producers apart.
     """
     number = lambda: rng.choice([1, 255, 256, 2**31 - 1])  # noqa: E731
     task = lambda: WorkflowTaskAttempt(  # noqa: E731
@@ -127,7 +132,11 @@ def producer(rng: random.Random) -> Producer:
     kind = rng.randrange(5)
     if kind == 0:
         workflow = WorkflowProducer(
-            namespace="ns", workflow_id="w", run_id="r", attempt=task()
+            namespace="ns",
+            workflow_id="w",
+            run_id="r",
+            workflow_task_id=rng.randrange(2),
+            attempt=task(),
         )
         return Producer(workflow=workflow)
     if kind == 1:
@@ -136,6 +145,7 @@ def producer(rng: random.Random) -> Producer:
             workflow_id="w",
             run_id="r",
             activity_id="a",
+            seq=rng.randrange(2),
             attempt=LocalActivityAttempt(task=task(), attempt=rng.choice([1, 256])),
         )
         return Producer(local_activity=local)
@@ -145,12 +155,13 @@ def producer(rng: random.Random) -> Producer:
             workflow_id="w",
             run_id="r",
             activity_id="a",
+            scheduled_event_id=rng.randrange(2),
             attempt=activity(),
         )
         return Producer(workflow_activity=scheduled)
     if kind == 3:
         standalone = StandaloneActivityProducer(
-            namespace="ns", activity_id="w", run_id="r", attempt=activity()
+            namespace="ns", activity_id="a", run_id="r", attempt=activity()
         )
         return Producer(standalone_activity=standalone)
     return Producer(client=ClientProducer(namespace="ns", id="r"))
@@ -201,7 +212,8 @@ class Calls:
         earlier = self.sent.setdefault((stream_id, kind), [])
         if earlier and rng.random() < 0.4:
             # The request id of a batch around the place where a Store forgets one. With the
-            # earlier attempt it's a resend, and with the new attempt it's none.
+            # earlier Producer it's a resend. A new Producer of the kind can have another
+            # attempt or other ids, and then it isn't a resend.
             again, request_id = rng.choice(earlier[-(WINDOW + 2) :])
             if rng.random() < 0.85:
                 batch.producer.CopyFrom(again.producer)
