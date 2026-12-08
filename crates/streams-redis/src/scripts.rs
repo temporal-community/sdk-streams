@@ -167,7 +167,7 @@ pub(crate) struct AppendArgs<'a> {
     pub(crate) window: NonZeroUsize,
     pub(crate) then: AfterWrite,
     pub(crate) producer: &'a Producer,
-    pub(crate) bodies: Vec<Vec<u8>>,
+    pub(crate) bodies: Vec<&'a Payload>,
 }
 
 impl ToRedisArgs for AppendArgs<'_> {
@@ -183,7 +183,12 @@ impl ToRedisArgs for AppendArgs<'_> {
             .write_redis_args(out);
         self.then.write_redis_args(out);
         out.write_arg(&self.producer.encode_to_vec());
-        self.bodies.write_redis_args(out);
+        // A body goes into the command with no buffer of its own. The command's buffer is a `Vec`,
+        // which grows, so the encode can't run out of room.
+        out.reserve_space_for_args(self.bodies.iter().map(|body| body.encoded_len()));
+        for body in &self.bodies {
+            let _ = body.encode(&mut out.bufmut_for_next_arg(body.encoded_len()));
+        }
     }
 }
 
@@ -287,6 +292,47 @@ impl FromRedisValue for Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attempt::ATTEMPT_KEY_LEN;
+    use redis::Arg;
+
+    #[test]
+    fn an_append_sends_each_body_as_one_argument() {
+        let producer = Producer::default();
+        let bodies = [
+            Payload {
+                data: b"a".to_vec(),
+                ..Default::default()
+            },
+            Payload {
+                metadata: [("k".to_string(), b"v".to_vec())].into(),
+                data: b"bc".to_vec(),
+                ..Default::default()
+            },
+        ];
+        let args = AppendArgs {
+            field: b"f",
+            attempt: [0; ATTEMPT_KEY_LEN],
+            request: [0; 16],
+            fence: Fence::Off,
+            window: NonZeroUsize::MIN,
+            then: AfterWrite::Answer,
+            producer: &producer,
+            bodies: bodies.iter().collect(),
+        };
+        let encoded: Vec<_> = bodies.iter().map(Message::encode_to_vec).collect();
+        // `Cmd` writes to its own buffer, and another `RedisWrite` takes the default way.
+        let other = args.to_redis_args();
+        assert_eq!(other[other.len() - 2..], encoded);
+        let call = ScriptCall::write(&APPEND, &[], args);
+        let sent: Vec<_> = call.cmd.args_iter().collect();
+        let sent = sent[sent.len() - 2..].iter().map(|arg| {
+            let Arg::Simple(arg) = arg else {
+                panic!("an append has only plain arguments");
+            };
+            arg.to_vec()
+        });
+        assert_eq!(sent.collect::<Vec<_>>(), encoded);
+    }
 
     #[test]
     fn an_answer_of_another_format_is_refused() {
