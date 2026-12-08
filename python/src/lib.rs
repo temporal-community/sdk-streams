@@ -244,7 +244,9 @@ impl RedisStore {
         })?;
         let call = operation(self.runtime.clone(), request);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            // Encode outside the GIL so Python can continue while Rust copies the response.
+            // Encoding into the `bytes` object skips the copy, but it isn't faster, because
+            // `encode` measures the message again. It also holds the GIL for the whole encode.
+            // For a page of 1 MiB, that's about 8 times as long as the copy.
             let response = call.await.map_err(stream_error)?.encode_to_vec();
             Ok(Python::attach(|py| PyBytes::new(py, &response).unbind()))
         })
