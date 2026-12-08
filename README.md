@@ -3,8 +3,8 @@
 Experimental.
 
 `temporalio-streams-redis` is the Redis Store of Temporal Streams, written in Rust. `RedisStore`
-serves the Store requests of the Stream API of [temporalio/api](https://github.com/temporalio/api).
-It needs Redis 7.0 or later.
+implements the `StreamStore` trait of the Stream contract of Temporal's Core SDK, which the crate
+copies. It needs Redis 7.0 or later.
 
 The unreleased [Python package](python/README.md) exposes `RedisStreamStore`.
 
@@ -14,18 +14,20 @@ Use a fresh `key_prefix` when replacing the namespace-based Store. See the
 ## Using the Store
 
 ```rust
+use std::sync::Arc;
+use temporalio_streams_redis::{
+    RedisServers, RedisStore, RedisStoreOptions, StreamRuntime, record::StoreLimits,
+};
+
 let servers = RedisServers::Standalone("redis://localhost:6379".parse()?);
 let store = RedisStore::new(RedisStoreOptions::new(servers))?;
-let request = CreateStreamRequest {
-    stream_id: "orders".to_string(),
-    ..Default::default()
-};
-let created = store.create_stream(request, "create-1".to_string()).await?;
+let runtime = StreamRuntime::new(Arc::new(store), StoreLimits::default());
 ```
 
-The Store connects at its first call. Its methods take the messages of
-`temporalio_streams_redis::proto`, and each checks its request before it uses Redis. The limits of
-a batch are settings of the Stream config of the SDK that calls the Store, so the Store has none.
+The Store connects at its first call. Call it through a `StreamRuntime`, which checks each request
+before the Store gets it. The runtime takes the limits of a batch, which are settings of the Stream
+config of the SDK that calls the Store. The Store has none. The crate exports the trait, the
+runtime, their errors and the protos, so a caller needs no other crate.
 
 | Option | Default | Use |
 |---|---|---|

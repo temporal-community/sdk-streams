@@ -66,8 +66,9 @@ each Workflow that reads the Stream is deleted. Expired Records cannot be recove
 
 ## Checks
 
-Each call checks its request, as the Stream API requires, before it uses Redis. SDK Core runs the
-same checks for the appends and reads of Workflow code, so those calls are checked twice.
+Every call goes through the Stream runtime of Core, which the Redis crate copies, so it checks the
+request and the response. SDK Core runs the same checks for the appends and reads of Workflow
+code, so those calls are checked twice.
 
 ## Limits
 
