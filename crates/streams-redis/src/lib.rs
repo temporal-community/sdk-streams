@@ -6,9 +6,8 @@
     clippy::cast_possible_truncation
 )]
 
-//! The experimental Redis Store of Temporal Streams. [`RedisStore`] implements the
-//! [`StreamStore`](temporalio_streams::StreamStore) trait of `temporalio-streams` on Redis, and
-//! `docs/redis.md` describes what it stores.
+//! The experimental Redis Store of Temporal Streams. [`RedisStore`] takes the Store requests of
+//! the Stream API, which are in [`proto`], and `docs/redis.md` describes what it stores.
 
 mod conn;
 mod error;
@@ -16,10 +15,11 @@ mod keys;
 mod offset;
 mod options;
 mod producer;
+pub mod proto;
 mod scripts;
 mod store;
 
-pub use error::RedisStoreError;
+pub use error::{RedisStoreError, StreamError};
 pub use options::{
     ClusterNodeUrl, Fence, KeyPrefix, RedisServers, RedisStoreOptions, RedisUrl, WaitForReplicas,
 };

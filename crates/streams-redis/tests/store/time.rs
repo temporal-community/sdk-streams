@@ -3,13 +3,14 @@
 use crate::{
     reads::until_blocked,
     support::{
-        NoRequestId, Redis, append, create, describe, keys, made, read, reason, runtime, standalone,
+        NoRequestId, Redis, append, create, describe, keys, made, read, reason, redis_store,
+        standalone,
     },
 };
 use redis::aio::MultiplexedConnection;
 use std::time::Duration;
-use temporalio_streams::proto::{
-    ReadRecordsResponse, StreamErrorReason, StreamIdConflictPolicy, sdk::CreateStreamRequest,
+use temporalio_streams_redis::proto::{
+    CreateStreamRequest, ReadRecordsResponse, StreamErrorReason, StreamIdConflictPolicy,
 };
 
 /// How long the meta key stays after its Stream expired, in ms.
@@ -65,7 +66,7 @@ async fn the_retention_starts_again_at_each_append() {
             let mut options = standalone(redis.url());
             options.key_prefix = prefix.parse().unwrap();
             options.retention = retention;
-            runtime(options)
+            redis_store(options)
         });
         let keys = keys(&prefix, "s");
         let retention = ttl.as_millis().min(MAX_TTL) as i64;
@@ -93,7 +94,7 @@ async fn the_retention_starts_again_at_each_append() {
             let writes = match call {
                 Call::Create => {
                     let created = store.create_stream(create("s"), "c".to_string()).await;
-                    assert_eq!(created, Ok(made(&create("s"))), "{context}");
+                    assert_eq!(created, Ok(made()), "{context}");
                     true
                 }
                 Call::Append => {
@@ -113,7 +114,7 @@ async fn the_retention_starts_again_at_each_append() {
                 }
                 Call::RetryCreate => {
                     let retry = store.create_stream(create("s"), "c".to_string()).await;
-                    assert_eq!(retry, Ok(made(&create("s"))), "{context}");
+                    assert_eq!(retry, Ok(made()), "{context}");
                     false
                 }
                 Call::UseExisting => {
@@ -161,7 +162,7 @@ async fn an_expired_stream_answers_expired_until_the_store_forgets_it() {
     let retention = Duration::from_secs(2);
     let mut options = standalone(redis.url());
     options.retention = retention;
-    let store = runtime(options);
+    let store = redis_store(options);
     store.create_no_id(create("s")).await.unwrap();
     let appended = store.append_no_id(append("s", &[b"x"])).await.unwrap();
     let expired = StreamErrorReason::Expired;
@@ -224,10 +225,7 @@ async fn an_expired_stream_answers_expired_until_the_store_forgets_it() {
         reason(store.describe_stream(describe("s")).await),
         StreamErrorReason::NotFound
     );
-    assert_eq!(
-        store.create_no_id(create("s")).await,
-        Ok(made(&create("s")))
-    );
+    assert_eq!(store.create_no_id(create("s")).await, Ok(made()));
     // The new Stream has none of the Records of the expired one.
     let page = store.read_records(read("s", &[])).await;
     assert_eq!(page, Ok(ReadRecordsResponse::default()));

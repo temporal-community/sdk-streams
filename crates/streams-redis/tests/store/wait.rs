@@ -5,39 +5,32 @@ use crate::{
     faults::after_outage,
     reads::until_blocked_in,
     support::{
-        Cluster, NoRequestId, Redis, append, create, keys, made, read, reason, runtime, standalone,
-        stream_ref,
+        Cluster, NoRequestId, Redis, append, create, keys, made, read, reason, redis_store,
+        standalone,
     },
 };
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
-use temporalio_streams::{
-    AnyReason, StreamError, StreamRuntime,
-    proto::{
-        StreamErrorReason, StreamIdConflictPolicy,
-        sdk::{CreateStreamRequest, CreateStreamResponse},
-    },
+use temporalio_streams_redis::{
+    RedisStore, RedisStoreOptions, StreamError, WaitForReplicas,
+    proto::{CreateStreamRequest, CreateStreamResponse, StreamErrorReason, StreamIdConflictPolicy},
 };
-use temporalio_streams_redis::{RedisStoreOptions, WaitForReplicas};
 
 /// Returns a Store whose writes wait for one replica, for up to `timeout`.
-fn waits(mut options: RedisStoreOptions, timeout: Duration) -> StreamRuntime {
+fn waits(mut options: RedisStoreOptions, timeout: Duration) -> RedisStore {
     let mut wait = WaitForReplicas::new(NonZeroUsize::MIN);
     wait.timeout = timeout;
     options.wait = Some(wait);
     // Redis ends a `WAIT` at its next timer tick, which can be 100 ms after the timeout.
     options.response_timeout = timeout + Duration::from_secs(5);
-    runtime(options)
+    redis_store(options)
 }
 
 /// Panics unless the write failed because its one replica doesn't have it.
-fn assert_not_replicated<T, R>(written: Result<T, StreamError<R>>)
-where
-    R: From<AnyReason> + PartialEq,
-{
+fn assert_not_replicated<T>(written: Result<T, StreamError>) {
     let Err(error) = written else {
         panic!("the write didn't wait for its replica");
     };
-    let outage = error.reason == R::from(AnyReason::StoreUnavailable);
+    let outage = error.reason == StreamErrorReason::StoreUnavailable;
     let cause = error.message.starts_with("0 of 1 replicas have the write");
     assert!(outage && cause, "{}", error.message);
 }
@@ -47,7 +40,7 @@ where
 async fn a_write_waits_for_its_replicas() {
     let redis = Redis::start(&[]);
     let replica = redis.start_replica();
-    let plain = runtime(standalone(redis.url()));
+    let plain = redis_store(standalone(redis.url()));
     // Each Store has its own connections. A `WAIT` covers the last write of its connection, so
     // a call on the connection of an earlier write would wait for that write anyway.
     let short = Duration::from_millis(100);
@@ -77,12 +70,9 @@ async fn a_write_waits_for_its_replicas() {
         .await
         .unwrap();
     let created = after_outage(|| third.create_stream(other.clone(), other_id.clone())).await;
-    assert_eq!(created, Ok(made(&other)));
+    assert_eq!(created, Ok(made()));
     let found = after_outage(|| fourth.create_no_id(found.clone())).await;
-    let existing = CreateStreamResponse {
-        stream_ref: stream_ref("other"),
-        created: false,
-    };
+    let existing = CreateStreamResponse { created: false };
     assert_eq!(found, Ok(existing));
     let all = plain.read_records(read("s", &[])).await.unwrap();
     let bodies = all
@@ -172,8 +162,8 @@ async fn a_cluster_write_waits_for_the_replica_of_its_own_node() {
     assert_not_replicated(store.create_stream(first.clone(), request_id.clone()).await);
     // A `WAIT` on any other node would also answer for the first Stream.
     let created = store.create_stream(other.clone(), request_id.clone()).await;
-    assert_eq!(created, Ok(made(&other)));
+    assert_eq!(created, Ok(made()));
     cluster.replicas[0].resume();
     let retried = after_outage(|| store.create_stream(first.clone(), request_id.clone())).await;
-    assert_eq!(retried, Ok(made(&first)));
+    assert_eq!(retried, Ok(made()));
 }

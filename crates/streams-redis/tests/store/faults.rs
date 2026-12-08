@@ -3,11 +3,10 @@
 
 use crate::support::{
     NoRequestId, Proxy, Redis, append, create, describe, free_port, keys, made, read, reason,
-    runtime, snapshot, standalone,
+    redis_store, snapshot, standalone,
 };
 use std::{future::Future, time::Duration};
-use temporalio_streams::{AnyReason, StreamError, proto::StreamErrorReason};
-use temporalio_streams_redis::RedisStoreError;
+use temporalio_streams_redis::{RedisStoreError, StreamError, proto::StreamErrorReason};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -29,7 +28,7 @@ async fn missing_acl_checks_are_an_outage_before_any_write() {
     ] {
         let script = redis::Script::new(&[legacy, state, write, body].concat());
         let error = script.invoke_async::<_, ()>(&mut admin).await.unwrap_err();
-        let error = temporalio_streams::AppendError::from(RedisStoreError::from(error));
+        let error = StreamError::from(RedisStoreError::from(error));
         assert!(outage(error).contains("needs Redis 7.0"));
     }
     let keys: usize = redis::cmd("DBSIZE").query_async(&mut admin).await.unwrap();
@@ -41,7 +40,7 @@ async fn missing_acl_checks_are_an_outage_before_any_write() {
 async fn a_newer_format_refuses_every_call() {
     let redis = Redis::start(&[]);
     let mut admin = redis.admin().await;
-    let store = runtime(standalone(redis.url()));
+    let store = redis_store(standalone(redis.url()));
     store.create_no_id(create("s")).await.unwrap();
     store.append_no_id(append("s", &[b"x"])).await.unwrap();
     let [meta, ..] = keys("temporal-streams", "s");
@@ -69,7 +68,7 @@ async fn a_newer_format_refuses_every_call() {
 async fn an_append_to_a_stream_with_a_broken_retention_writes_nothing() {
     let redis = Redis::start(&[]);
     let mut admin = redis.admin().await;
-    let store = runtime(standalone(redis.url()));
+    let store = redis_store(standalone(redis.url()));
     let [meta, ..] = keys("temporal-streams", "s");
     for broken in [
         None,
@@ -104,15 +103,14 @@ async fn an_append_to_a_stream_with_a_broken_retention_writes_nothing() {
 }
 
 /// Returns the first answer of `call` that is no outage, as a caller that retries gets it.
-pub(crate) async fn after_outage<T, R, F>(call: impl Fn() -> F) -> Result<T, StreamError<R>>
+pub(crate) async fn after_outage<T, F>(call: impl Fn() -> F) -> Result<T, StreamError>
 where
-    R: From<AnyReason> + PartialEq,
-    F: Future<Output = Result<T, StreamError<R>>>,
+    F: Future<Output = Result<T, StreamError>>,
 {
     let started = Instant::now();
     loop {
         match call().await {
-            Err(error) if error.reason == R::from(AnyReason::StoreUnavailable) => {
+            Err(error) if error.reason == StreamErrorReason::StoreUnavailable => {
                 assert!(
                     started.elapsed() < Duration::from_secs(20),
                     "{}",
@@ -130,7 +128,7 @@ where
 async fn a_lost_reply_is_an_outage_and_its_retry_writes_nothing() {
     let redis = Redis::start(&[]);
     let proxy = Proxy::start(redis.port).await;
-    let store = runtime(standalone(proxy.url()));
+    let store = redis_store(standalone(proxy.url()));
     let unavailable = StreamErrorReason::StoreUnavailable;
     // Redis has each script after these calls, so the next call of one runs it at its first try.
     store.create_no_id(create("warm")).await.unwrap();
@@ -147,7 +145,7 @@ async fn a_lost_reply_is_an_outage_and_its_retry_writes_nothing() {
         unavailable
     );
     let created = after_outage(|| store.create_stream(request.clone(), request_id.clone())).await;
-    assert_eq!(created, Ok(made(&request)));
+    assert_eq!(created, Ok(made()));
 
     let (request, request_id) = (append("s", &[b"a", b"b"]), "append-1".to_string());
     proxy.lose_next_reply();
@@ -171,17 +169,17 @@ async fn a_lost_reply_is_an_outage_and_its_retry_writes_nothing() {
 #[ignore = "needs Redis"]
 async fn a_store_that_starts_before_redis_connects_later() {
     let port = free_port();
-    let store = runtime(standalone(format!("redis://127.0.0.1:{port}")));
+    let store = redis_store(standalone(format!("redis://127.0.0.1:{port}")));
     let unavailable = StreamErrorReason::StoreUnavailable;
     assert_eq!(reason(store.create_no_id(create("s")).await), unavailable);
     let _redis = Redis::start_on(port, &[]);
     let created = store.create_no_id(create("s")).await;
-    assert_eq!(created, Ok(made(&create("s"))));
+    assert_eq!(created, Ok(made()));
 }
 
 /// Returns the message of an outage, or panics for an error with another reason.
-fn outage<R: From<AnyReason> + PartialEq>(error: StreamError<R>) -> String {
-    let unavailable = error.reason == R::from(AnyReason::StoreUnavailable);
+fn outage(error: StreamError) -> String {
+    let unavailable = error.reason == StreamErrorReason::StoreUnavailable;
     assert!(unavailable, "{}", error.message);
     error.message
 }
@@ -207,21 +205,21 @@ async fn a_wrong_setup_is_an_outage_that_says_its_cause() {
     let mut password = redis::cmd("CONFIG");
     password.arg("SET").arg("requirepass").arg("secret");
     let _: () = password.query_async(&mut admin).await.unwrap();
-    let no_password = runtime(standalone(redis.url()));
+    let no_password = redis_store(standalone(redis.url()));
     let message = outage(no_password.create_no_id(create("s")).await.unwrap_err());
     assert!(
         message.to_lowercase().contains("authentication"),
         "{message}"
     );
 
-    let wrong_password = runtime(standalone(url(":wrong")));
+    let wrong_password = redis_store(standalone(url(":wrong")));
     let message = outage(wrong_password.create_no_id(create("s")).await.unwrap_err());
     assert!(
         message.to_lowercase().contains("authentication"),
         "{message}"
     );
 
-    let no_xadd = runtime(standalone(url("no-xadd:pw")));
+    let no_xadd = redis_store(standalone(url("no-xadd:pw")));
     no_xadd.create_no_id(create("s")).await.unwrap();
     let message = outage(
         no_xadd
@@ -247,7 +245,7 @@ async fn a_wrong_setup_is_an_outage_that_says_its_cause() {
             while let Ok(1..) = client.read(&mut request).await {}
         }
     });
-    let not_redis = runtime(standalone(not_redis));
+    let not_redis = redis_store(standalone(not_redis));
     let message = outage(not_redis.create_no_id(create("s")).await.unwrap_err());
     assert!(message.contains("another service"), "{message}");
 }
@@ -257,7 +255,7 @@ async fn a_wrong_setup_is_an_outage_that_says_its_cause() {
 async fn rejected_writes_leave_the_stream_and_its_expiries_intact() {
     let redis = Redis::start(&[]);
     let mut admin = redis.admin().await;
-    let store = runtime(standalone(format!(
+    let store = redis_store(standalone(format!(
         "redis://writer:local-test@127.0.0.1:{}",
         redis.port
     )));

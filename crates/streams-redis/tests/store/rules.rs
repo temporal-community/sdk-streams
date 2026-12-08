@@ -7,26 +7,18 @@ use redis::aio::ConnectionLike;
 use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroUsize,
-    sync::Arc,
 };
-use temporalio_common::protos::temporal::api::common::v1::Payload;
-use temporalio_streams::{
-    StreamRuntime, StreamStore,
-    attempt::{ATTEMPT_KEY_LEN, attempt_key},
+use temporalio_streams_redis::{
+    Fence, RedisStore, RedisStoreOptions, StreamError, WaitForReplicas,
     proto::{
-        self, ActivityAttempt, AppendRecord, AppendRecordsResponse, ClientProducer,
-        DescribeStreamResponse, LocalActivityAttempt, LocalActivityProducer, Producer,
+        ActivityAttempt, AppendRecord, AppendRecordsRequest, AppendRecordsResponse, ClientProducer,
+        CreateStreamRequest, CreateStreamResponse, DescribeStreamRequest, DescribeStreamResponse,
+        LocalActivityAttempt, LocalActivityProducer, Payload, Producer, ReadRecordsRequest,
         ReadRecordsResponse, StandaloneActivityProducer, StreamErrorReason, StreamIdConflictPolicy,
         StreamRecord, WorkflowActivityProducer, WorkflowProducer, WorkflowTaskAttempt,
         producer::Kind,
-        sdk::{
-            AppendRecordsRequest, CreateStreamRequest, CreateStreamResponse, DescribeStreamRequest,
-            ReadRecordsRequest, StreamRef,
-        },
     },
-    record::StoreLimits,
 };
-use temporalio_streams_redis::{Fence, RedisStore, RedisStoreOptions, WaitForReplicas};
 
 /// The batches that a Store of a run remembers for a Producer. They're few, so that a seed passes
 /// the edge of a window often.
@@ -75,11 +67,20 @@ async fn run_seeds<C: ConnectionLike + Clone>(
     }
 }
 
-type AttemptKey = [u8; ATTEMPT_KEY_LEN];
+/// The parts of an attempt, in the order that the attempts of a Producer compare:
+///
+/// 1. The started event id of the Workflow Task
+/// 2. The attempt number of that Workflow Task
+/// 3. The started time of that task, in nanoseconds since 1970
+/// 4. The scheduled time of the Activity attempt, in nanoseconds since 1970
+/// 5. The attempt number of the Activity or the Local Activity
+///
+/// The test orders attempts by these, so that it checks the attempt keys of the Store.
+type Attempt = (i64, i32, i128, i128, i32);
 
 /// A batch that the Store accepted, as it remembers one.
 struct Batch {
-    attempt: AttemptKey,
+    attempt: Attempt,
     request_id: String,
     answer: AppendRecordsResponse,
 }
@@ -87,7 +88,7 @@ struct Batch {
 /// What the Store has for one Producer of a Stream.
 #[derive(Default)]
 struct Writer {
-    newest_attempt: Option<AttemptKey>,
+    newest_attempt: Option<Attempt>,
     batches: VecDeque<Batch>,
 }
 
@@ -147,9 +148,7 @@ enum Expected {
 struct Via {
     fence: Fence,
     window: usize,
-    /// The Store with no runtime in front, to see what the runtime changes of its answers.
-    store: Arc<RedisStore>,
-    runtime: StreamRuntime,
+    store: RedisStore,
 }
 
 /// The run of one seed, with its Stores, the Streams that the test knows, and the generator.
@@ -175,12 +174,10 @@ impl<C: ConnectionLike> Run<C> {
             options.key_prefix = prefix.parse().unwrap();
             options.fence = fence;
             options.resend_window = NonZeroUsize::new(window).unwrap();
-            let store = Arc::new(RedisStore::new(options).unwrap());
             Via {
                 fence,
                 window,
-                runtime: StreamRuntime::new(store.clone(), StoreLimits::default()),
-                store,
+                store: RedisStore::new(options).unwrap(),
             }
         });
         Self {
@@ -226,24 +223,19 @@ impl<C: ConnectionLike> Run<C> {
 
     fn next_call(&mut self) -> Call {
         let stream_id = self.rng.pick(&STREAMS).to_string();
-        // The Store gets only the id of a ref, and a create returns the ref as the request had it.
-        let stream_ref = Some(StreamRef {
-            id: stream_id.clone(),
-            store: self.rng.pick(&["", "redis"]).to_string(),
-        });
         match self.rng.below(100) {
             0..10 => Call::Create(
                 CreateStreamRequest {
-                    new_stream_ref: stream_ref,
+                    stream_id,
                     id_conflict_policy: self.rng.below(3) as i32,
                 },
                 self.rng.pick(&["", "c1", "c2"]).to_string(),
             ),
             10..59 => {
-                let (request, request_id) = self.next_append(stream_ref);
+                let (request, request_id) = self.next_append(stream_id);
                 Call::Append(request, request_id)
             }
-            59..66 => Call::Describe(DescribeStreamRequest { stream_ref }),
+            59..66 => Call::Describe(DescribeStreamRequest { stream_id }),
             66..68 => Call::LoseLog(stream_id),
             68..70 => Call::StepClockBack(stream_id),
             _ => {
@@ -266,7 +258,7 @@ impl<C: ConnectionLike> Run<C> {
                     max_records: self.rng.below(6) as i32,
                     max_bytes: max_bytes as i64,
                     wait: None,
-                    stream_ref,
+                    stream_id,
                 })
             }
         }
@@ -274,7 +266,7 @@ impl<C: ConnectionLike> Run<C> {
 
     /// Returns a new batch and its request id, or the Producer and the request id of an earlier
     /// batch. Its Records are new either way, since a resend doesn't compare them.
-    fn next_append(&mut self, stream_ref: Option<StreamRef>) -> (AppendRecordsRequest, String) {
+    fn next_append(&mut self, stream_id: String) -> (AppendRecordsRequest, String) {
         let records = (0..1 + self.rng.below(3)).map(|_| AppendRecord {
             body: Some(Payload {
                 metadata: (0..self.rng.below(3))
@@ -289,7 +281,7 @@ impl<C: ConnectionLike> Run<C> {
         let append = match recent.is_empty() || self.rng.chance(60) {
             true => (
                 AppendRecordsRequest {
-                    stream_ref,
+                    stream_id,
                     producer: Some(producer(&mut self.rng)),
                     records,
                 },
@@ -347,11 +339,11 @@ impl<C: ConnectionLike> Run<C> {
 
     /// Makes the fault of a call that is one, and returns the Stream of any other call.
     async fn apply_fault(&mut self, call: &Call) -> Option<String> {
-        let stream_ref = match call {
-            Call::Create(request, _) => &request.new_stream_ref,
-            Call::Append(request, _) => &request.stream_ref,
-            Call::Read(request) => &request.stream_ref,
-            Call::Describe(request) => &request.stream_ref,
+        let stream_id = match call {
+            Call::Create(request, _) => &request.stream_id,
+            Call::Append(request, _) => &request.stream_id,
+            Call::Read(request) => &request.stream_id,
+            Call::Describe(request) => &request.stream_id,
             Call::LoseLog(stream_id) => {
                 let known = self.known.get_mut(stream_id).unwrap();
                 let [_, log, ..] = keys(&self.prefix, stream_id);
@@ -390,7 +382,7 @@ impl<C: ConnectionLike> Run<C> {
                 return None;
             }
         };
-        Some(id_of(stream_ref.as_ref()).to_string())
+        Some(stream_id.clone())
     }
 
     /// States the rules of a call on what the test knows, and records what the call changes.
@@ -399,16 +391,8 @@ impl<C: ConnectionLike> Run<C> {
         let fences = fence == Fence::On;
         match call {
             Call::Create(request, request_id) => {
-                let known = self
-                    .known
-                    .get_mut(id_of(request.new_stream_ref.as_ref()))
-                    .unwrap();
-                let created = |created| {
-                    Answer::Created(CreateStreamResponse {
-                        stream_ref: request.new_stream_ref.clone(),
-                        created,
-                    })
-                };
+                let known = self.known.get_mut(&request.stream_id).unwrap();
+                let created = |created| Answer::Created(CreateStreamResponse { created });
                 let Some(created_by) = &known.created_by else {
                     known.created_by = Some(request_id.clone());
                     return Expected::Written(created(true));
@@ -423,7 +407,7 @@ impl<C: ConnectionLike> Run<C> {
                 }
             }
             Call::Append(request, request_id) => {
-                let known = &self.known[id_of(request.stream_ref.as_ref())];
+                let known = &self.known[&request.stream_id];
                 if known.created_by.is_none() {
                     return refused(StreamErrorReason::NotFound);
                 }
@@ -444,7 +428,7 @@ impl<C: ConnectionLike> Run<C> {
                 Expected::NewBatch
             }
             Call::Describe(request) => {
-                let known = &self.known[id_of(request.stream_ref.as_ref())];
+                let known = &self.known[&request.stream_id];
                 if known.created_by.is_none() {
                     return refused(StreamErrorReason::NotFound);
                 }
@@ -453,7 +437,7 @@ impl<C: ConnectionLike> Run<C> {
                 }))
             }
             Call::Read(request) => {
-                let known = &self.known[id_of(request.stream_ref.as_ref())];
+                let known = &self.known[&request.stream_id];
                 let after = &request.after_offset;
                 if !after.is_empty() && after.len() != 16 {
                     return refused(StreamErrorReason::InvalidArgument);
@@ -474,35 +458,26 @@ impl<C: ConnectionLike> Run<C> {
     }
 
     async fn send(&self, call: &Call, via: &Via) -> Answer {
-        fn answer<T, R: Into<StreamErrorReason>>(
-            result: Result<T, temporalio_streams::StreamError<R>>,
-            ok: fn(T) -> Answer,
-        ) -> Answer {
-            result.map_or_else(|error| Answer::Refused(error.reason.into()), ok)
+        fn answer<T>(result: Result<T, StreamError>, ok: fn(T) -> Answer) -> Answer {
+            result.map_or_else(|error| Answer::Refused(error.reason), ok)
         }
-        let runtime = &via.runtime;
+        let store = &via.store;
         match call {
             Call::Create(request, request_id) => answer(
-                runtime
+                store
                     .create_stream(request.clone(), request_id.clone())
                     .await,
                 Answer::Created,
             ),
             Call::Append(request, request_id) => answer(
-                runtime
+                store
                     .append_records(request.clone(), request_id.clone())
                     .await,
                 Answer::Appended,
             ),
-            Call::Read(request) => {
-                let page = runtime.read_records(request.clone()).await;
-                // The Store keeps to both limits of a read, so the runtime has nothing to cut.
-                let bare = via.store.read_records(store_read(request)).await;
-                assert_eq!(bare, page, "seed {}, {request:?}", self.seed);
-                answer(page, Answer::Page)
-            }
+            Call::Read(request) => answer(store.read_records(request.clone()).await, Answer::Page),
             Call::Describe(request) => answer(
-                runtime.describe_stream(request.clone()).await,
+                store.describe_stream(request.clone()).await,
                 Answer::Described,
             ),
             Call::LoseLog(_) | Call::StepClockBack(_) => {
@@ -518,10 +493,7 @@ impl<C: ConnectionLike> Run<C> {
         else {
             panic!("the Store didn't write the batch: {answer:?}. {context}");
         };
-        let known = self
-            .known
-            .get_mut(id_of(request.stream_ref.as_ref()))
-            .unwrap();
+        let known = self.known.get_mut(&request.stream_id).unwrap();
         let producer = request.producer.as_ref().unwrap();
         let first = &appended.first_offset;
         assert!(first.len() == 16 && *first > known.newest(), "{context}");
@@ -558,12 +530,12 @@ impl<C: ConnectionLike> Run<C> {
         let mut records = Vec::new();
         loop {
             let request = ReadRecordsRequest {
-                stream_ref: crate::support::stream_ref(stream_id),
+                stream_id: stream_id.to_string(),
                 after_offset: after,
                 max_records: self.rng.below(5) as i32,
                 ..Default::default()
             };
-            let page = self.stores[0].runtime.read_records(request).await.unwrap();
+            let page = self.stores[0].store.read_records(request).await.unwrap();
             let Some(last) = page.records.last() else {
                 break;
             };
@@ -576,7 +548,7 @@ impl<C: ConnectionLike> Run<C> {
     }
 }
 
-/// The runtime counts a Record as the page encodes it, and it always keeps the first one.
+/// The Store counts a Record as the page encodes it, and it always keeps the first one.
 fn page(known: &Known, request: &ReadRecordsRequest) -> ReadRecordsResponse {
     let after = known
         .records
@@ -598,27 +570,11 @@ fn page(known: &Known, request: &ReadRecordsRequest) -> ReadRecordsResponse {
     ReadRecordsResponse { records }
 }
 
-/// Returns the read that the runtime gives the Store for an SDK read, which has only the id.
-fn store_read(request: &ReadRecordsRequest) -> proto::ReadRecordsRequest {
-    proto::ReadRecordsRequest {
-        stream_id: id_of(request.stream_ref.as_ref()).to_string(),
-        after_offset: request.after_offset.clone(),
-        max_records: request.max_records,
-        max_bytes: request.max_bytes,
-        wait: request.wait,
-    }
-}
-
-/// Returns the Stream id of the ref of a request. Every request of the test has a ref.
-fn id_of(stream_ref: Option<&StreamRef>) -> &str {
-    &stream_ref.unwrap().id
-}
-
 /// What identifies a Producer, as the proto field number of its kind and the ids of that kind.
 type WriterId = (u8, Vec<String>);
 
-/// Returns what identifies the Producer of a write in a Stream, and the key of its attempt.
-fn writer_of(producer: &Producer) -> (WriterId, AttemptKey) {
+/// Returns what identifies the Producer of a write in a Stream, and its attempt.
+fn writer_of(producer: &Producer) -> (WriterId, Attempt) {
     let (kind, ids) = match producer.kind.as_ref().unwrap() {
         Kind::Workflow(of) => (1, vec![&of.namespace, &of.workflow_id, &of.run_id]),
         Kind::LocalActivity(of) => {
@@ -641,7 +597,46 @@ fn writer_of(producer: &Producer) -> (WriterId, AttemptKey) {
         }
         _ => {}
     }
-    ((kind, ids), attempt_key(producer.kind.as_ref()))
+    ((kind, ids), attempt_of(producer.kind.as_ref().unwrap()))
+}
+
+fn attempt_of(kind: &Kind) -> Attempt {
+    let nanos = |time: Option<prost_types::Timestamp>| {
+        let time = time.unwrap_or_default();
+        i128::from(time.seconds) * 1_000_000_000 + i128::from(time.nanos)
+    };
+    let task = |task: Option<WorkflowTaskAttempt>| {
+        let task = task.unwrap();
+        (
+            task.started_event_id,
+            task.attempt,
+            nanos(task.started_time),
+        )
+    };
+    let scheduled = |attempt: Option<ActivityAttempt>| {
+        let attempt = attempt.unwrap();
+        (
+            0,
+            0,
+            0,
+            nanos(attempt.attempt_scheduled_time),
+            attempt.attempt,
+        )
+    };
+    match kind {
+        Kind::Workflow(of) => {
+            let (event_id, attempt, started) = task(of.attempt);
+            (event_id, attempt, started, 0, 0)
+        }
+        Kind::LocalActivity(of) => {
+            let local = of.attempt.unwrap();
+            let (event_id, attempt, started) = task(local.task);
+            (event_id, attempt, started, 0, local.attempt)
+        }
+        Kind::WorkflowActivity(of) => scheduled(of.attempt),
+        Kind::StandaloneActivity(of) => scheduled(of.attempt),
+        Kind::Client(_) => (0, 0, 0, 0, 0),
+    }
 }
 
 /// Returns a Producer of one of the five kinds, with one of two run ids and a random attempt.

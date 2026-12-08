@@ -6,6 +6,7 @@ mod acl;
 mod cluster;
 mod faults;
 mod reads;
+mod requests;
 mod rules;
 mod support;
 mod time;

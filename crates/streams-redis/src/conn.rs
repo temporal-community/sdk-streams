@@ -495,12 +495,14 @@ async fn until(deadline: Option<Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RedisStore, RedisStoreOptions};
+    use crate::{
+        RedisStore, RedisStoreOptions,
+        proto::{CreateStreamRequest, StreamErrorReason},
+    };
     use std::{
         future::{pending, ready},
         io,
     };
-    use temporalio_streams::{AnyReason, CreateReason, StreamStore, proto::CreateStreamRequest};
     use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
 
     #[tokio::test]
@@ -527,7 +529,7 @@ mod tests {
         .expect("the first create must use the configured timeout");
         assert_eq!(
             result.unwrap_err().reason,
-            CreateReason::Other(AnyReason::StoreUnavailable)
+            StreamErrorReason::StoreUnavailable
         );
     }
 
