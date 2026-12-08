@@ -86,6 +86,10 @@ them, and needs `redis-server` in the `PATH`, or its path in `REDIS_SERVER`. Eac
 servers that it needs on free ports and stops them. `STREAMS_SEED=<seed>` runs one seed of a
 generated test.
 
+`cargo run --release --example boundary` times the protobuf decode and encode that the Rust side
+of a lang bridge does for each call. `python/scripts/bench_boundary.py` times the Python side. Its
+docstring has the `uv` command to run it.
+
 ## License
 
 MIT. See `LICENSE.txt`.
