@@ -1,4 +1,5 @@
-// `scripts/sync-contract.sh` copies the protos from the Core release in `CORE_REF`.
+// Don't edit `protos` by hand. `scripts/sync-contract.sh` copies them from the Core release in
+// `CORE_REF`.
 fn main() -> std::io::Result<()> {
     println!("cargo:rerun-if-changed=protos");
     prost_build::compile_protos(

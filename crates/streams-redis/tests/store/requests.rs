@@ -1,4 +1,4 @@
-//! The checks of a request, which come before any call of Redis.
+//! The runtime checks a request before the Store calls Redis.
 
 use crate::support::{self, free_port, record, standalone, stream_ref};
 use std::{fmt::Display, sync::Arc};
@@ -13,8 +13,8 @@ use temporalio_streams_redis::{
     record::StoreLimits,
 };
 
-/// Returns the Store of a port that nothing listens on, behind the runtime with no batch limits as
-/// a lang bridge has it. A call that passes the checks fails with `STORE_UNAVAILABLE`.
+/// Returns a runtime with no batch limits, as a lang bridge has it. Its Store uses a port with no
+/// server, so a call that passes the checks fails with `STORE_UNAVAILABLE`.
 fn no_server() -> StreamRuntime {
     let options = standalone(format!("redis://127.0.0.1:{}", free_port()));
     let store = RedisStore::new(options).unwrap();
@@ -124,7 +124,7 @@ async fn a_bad_request_fails_before_the_store_calls_redis() {
             invalid("wait exceeds the protobuf Duration range"),
         ),
         (describe(|r| r.stream_ref = stream_ref("")).await, no_id()),
-        // The first check that a request fails decides its error.
+        // When a request fails more than one check, the first one gives the error.
         (
             append(|r| {
                 r.stream_ref = stream_ref("");
@@ -154,7 +154,7 @@ async fn a_bad_request_fails_before_the_store_calls_redis() {
         assert_eq!(result, Err(error));
     }
 
-    // The largest values of each check pass it, and the call then needs Redis.
+    // The largest valid values pass each check, so the call gets to Redis.
     let longest_wait = ReadRecordsRequest {
         wait: Some(prost_types::Duration {
             seconds: 315_576_000_000,

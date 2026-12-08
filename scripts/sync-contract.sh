@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Copies the Stream contract of an sdk-rust Core release, such as `CORE_TAG=core-v0.13.0`: the
-# source of its `temporalio-streams` crate into `crates/streams-redis/src/contract`, and the Store
-# protos that the release compiles into `crates/streams-redis/protos`. Then
-# `crates/streams-redis/CORE_REF` has the tag and its commit. Without `CORE_TAG` the script copies
-# the recorded commit again, so that `git diff` shows whether the copies still match it.
+# Copies the Stream contract of an sdk-rust Core release, such as `CORE_TAG=core-v0.13.0`. The
+# `temporalio-streams` source goes to `crates/streams-redis/src/contract`. The Store protos that
+# the release compiles go to `crates/streams-redis/protos`. `crates/streams-redis/CORE_REF` gets
+# the tag and its commit. Without `CORE_TAG`, the script copies the recorded commit again. Then
+# `git diff` shows if the copies still match it.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,8 +17,8 @@ if [ -n "${CORE_TAG:-}" ]; then
 else
   ref=$commit
 fi
-# The Store messages, the requests of an SDK, and the files that they import. protoc has the
-# `google/protobuf` ones.
+# The Store messages, the SDK requests, and the files they import. `protoc` ships the
+# `google/protobuf` files, so they aren't here.
 files=(
   temporal/api/common/v1/message.proto
   temporal/api/enums/v1/common.proto
@@ -38,9 +38,9 @@ git -C "$checkout" checkout -q FETCH_HEAD
 src=$checkout/crates/streams/src
 api=$checkout/crates/protos/protos/api_upstream
 
-# The crate is a module here, so its paths start at `crate::contract`. Its protos are this crate's
-# `proto` module, and its doctests use the re-exports of this crate. The first rewrite must come
-# before the ones that make a `crate::` path.
+# The crate is a module here, so its paths start at `crate::contract`. Its protos come from this
+# crate's `proto` module. Its doctests use this crate's re-exports. The `crate::` rewrite must
+# run first, or it changes the `crate::` paths that the others make.
 rewrite() {
   sed -e 's/crate::/crate::contract::/g' \
     -e 's/temporalio_common::protos::/crate::proto::/g' \
@@ -49,9 +49,8 @@ rewrite() {
     "$1"
 }
 
-# Each check comes before any change, so that a failure leaves the copies as they are. A file
-# that a proto starts to import must join the list, and a path that the rewrites miss needs a
-# new rewrite.
+# All checks run before any change, so a failure leaves the copies as they are. When a proto
+# imports a new file, add it to the list. When the rewrites miss a path, add a rewrite.
 listed() {
   local file
   for file in "${files[@]}"; do

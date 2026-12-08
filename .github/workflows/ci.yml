@@ -5,7 +5,7 @@ on:
   push:
     branches: [main]
 
-# The jobs only read the repo, and `setup-protoc` reads releases. prost-build needs protoc.
+# The jobs only read the repo. `setup-protoc` reads releases, because `prost-build` needs `protoc`.
 permissions:
   contents: read
 
@@ -25,7 +25,7 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
-      # The copies of the Core release must be unchanged.
+      # The copies must match the Core commit in `CORE_REF`.
       - run: scripts/sync-contract.sh && git diff --exit-code && test -z "$(git status --porcelain)"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --tests -- -D warnings
@@ -115,8 +115,8 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace --no-default-features --features fips
-      # Normal and build edges only, since the tests' own dependencies may depend on `ring`. The
-      # default build takes none either.
+      # Only normal and build edges, because test dependencies can use `ring`. The default build
+      # mustn't link it either.
       - run: |
           for features in "--no-default-features --features fips" ""; do
             tree=$(cargo tree --workspace -e normal,build $features -i ring --target all)

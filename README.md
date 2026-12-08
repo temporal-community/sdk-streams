@@ -3,8 +3,8 @@
 Experimental.
 
 `temporalio-streams-redis` is the Redis Store of Temporal Streams, written in Rust. `RedisStore`
-implements the `StreamStore` trait of the Stream contract of Temporal's Core SDK, which the crate
-copies. It needs Redis 7.0 or later.
+implements the `StreamStore` trait of the Stream contract of Temporal's Core SDK. The crate has its
+own copy of that contract. It needs Redis 7.0 or later.
 
 The unreleased [Python package](python/README.md) exposes `RedisStreamStore`.
 
@@ -27,7 +27,7 @@ let runtime = StreamRuntime::new(Arc::new(store), StoreLimits::default());
 The Store connects at its first call. Call it through a `StreamRuntime`, which checks each request
 before the Store gets it. The runtime takes the limits of a batch, which are settings of the Stream
 config of the SDK that calls the Store. The Store has none. The crate exports the trait, the
-runtime, their errors and the protos, so a caller needs no other crate.
+runtime, their errors and the protos, so you don't need another crate.
 
 | Option | Default | Use |
 |---|---|---|
@@ -55,18 +55,19 @@ each Workflow that reads the Stream is deleted. Expired Records cannot be recove
 
 ## Building
 
-- The Stream contract and its protos are copies from a Core release of
-  [sdk-rust](https://github.com/temporalio/sdk-rust), which `crates/streams-redis/CORE_REF` names
-  by its tag and commit. `crates/streams-redis/src/contract` has the source of its
-  `temporalio-streams` crate, with paths rewritten for a module, and `crates/streams-redis/protos`
-  has the Stream protos that the release compiles. Don't edit either by hand.
-- `CORE_TAG=<tag> scripts/sync-contract.sh` replaces both copies with those of another release,
-  such as `core-v0.14.0`, and records it. With no `CORE_TAG`, the script copies the recorded commit
-  again, so that `git diff` shows whether the copies still match it. A release can change the
-  contract, so the Store may need changes too.
-- The build generates the messages from the protos, so it needs `protoc`.
+- The Stream contract and its protos come from a Core release of
+  [sdk-rust](https://github.com/temporalio/sdk-rust). `crates/streams-redis/CORE_REF` has the tag
+  and the commit of that release. `crates/streams-redis/src/contract` is its `temporalio-streams`
+  crate, with paths changed to fit a module. `crates/streams-redis/protos` has the Stream protos
+  that the release compiles. Don't edit these copies by hand, because CI compares them with the
+  release.
+- To take another release, such as `core-v0.14.0`, run `CORE_TAG=<tag> scripts/sync-contract.sh`.
+  It replaces both copies and updates `CORE_REF`. A new release can change the contract, so the
+  Store might need changes too. Without `CORE_TAG`, the script copies the recorded commit again. Then
+  `git diff` shows if the copies still match.
+- The build compiles the protos, so it needs `protoc`.
 - A FIPS build uses `default-features = false` and the `fips` feature. The default feature,
-  `tls-aws-lc`, makes AWS-LC the rustls provider, without its FIPS mode.
+  `tls-aws-lc`, uses AWS-LC as the `rustls` provider, but not in FIPS mode.
 
 ## Testing
 

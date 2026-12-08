@@ -1,13 +1,12 @@
-//! The Stream protos of temporalio/api, as the Store and [`StreamRuntime`](crate::StreamRuntime)
-//! take and return them. The requests of an SDK are in [`sdk`].
+//! The Stream protos of `temporalio/api` that the Store and
+//! [`StreamRuntime`](crate::StreamRuntime) use. The requests of an SDK are in [`sdk`].
 
 pub use crate::contract::proto::*;
 pub use prost_types::{Duration, Timestamp};
 pub use temporal::api::common::v1::{Payload, payload};
 
-// The generated code refers to other packages by their relative module paths, so the modules
-// follow the proto packages. The common package has messages of other APIs, which the Store
-// doesn't use.
+// The generated code uses relative paths to other packages, so the modules must follow the proto
+// packages. `dead_code` is allowed because the common package has messages of other APIs.
 #[allow(dead_code, missing_docs, unreachable_pub, clippy::all)]
 pub(crate) mod temporal {
     pub mod api {

@@ -78,7 +78,7 @@ Unsigned byte order matches Record order. The Store never trims or changes entri
 Workflow Task retries share a Producer. Tasks after a completed task use another Producer.
 A Local Activity keeps its Activity id and the seq of its first schedule across retries.
 Each Activity or client writer is a separate Producer.
-`attempt::producer_key` of the Stream contract encodes its kind and ids.
+The Stream contract's `attempt::producer_key` encodes its kind and ids.
 The Redis hash field contains that key unchanged.
 
 1. The kind's proto field number, one byte.

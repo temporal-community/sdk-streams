@@ -16,8 +16,8 @@ pip install "temporalio @ git+https://github.com/temporalio/sdk-python@moe/strea
 pip install ./python
 ```
 
-The SDK and the Store pass each other the Store messages of the Stream API, so they must use
-compatible versions of its protos. Before publishing this package, set its `temporalio` lower
+The SDK and the Store send each other the Store messages of the Stream API. They must use
+compatible versions of its protos. Before you publish this package, set its `temporalio` lower
 bound to the first SDK release with Stream support.
 
 ## Use
@@ -66,7 +66,7 @@ each Workflow that reads the Stream is deleted. Expired Records cannot be recove
 
 ## Checks
 
-Every call goes through the Stream runtime of Core, which the Redis crate copies, so it checks the
+Every call goes through the copy of Core's Stream runtime in the Redis crate. It checks the
 request and the response. SDK Core runs the same checks for the appends and reads of Workflow
 code, so those calls are checked twice.
 

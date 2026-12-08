@@ -31,7 +31,7 @@ const PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// A Stream Store that keeps its Streams in Redis 7.0 or later.
 ///
-/// Wrap it in [`StreamRuntime`](crate::StreamRuntime) for request validation.
+/// Wrap it in [`StreamRuntime`](crate::StreamRuntime), which checks each request.
 /// Batch limits come from the calling SDK configuration.
 pub struct RedisStore {
     settings: Settings,

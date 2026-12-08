@@ -9,14 +9,14 @@
 //! The experimental Redis Store of Temporal Streams. [`RedisStore`] implements the
 //! [`StreamStore`] trait on Redis, and `docs/redis.md` describes what it stores.
 //!
-//! The trait, [`StreamRuntime`] and their errors are the Stream contract of Temporal's Core SDK,
-//! which this crate copies, so that a caller needs no other crate. Wrap the Store in a
-//! [`StreamRuntime`], which checks each request before the Store gets it.
+//! The trait, [`StreamRuntime`] and their errors come from the Stream contract of Temporal's Core
+//! SDK. This crate has a copy of it, so you don't need another crate. Wrap the Store in a
+//! [`StreamRuntime`]. It checks each request before the Store gets it.
 
 mod conn;
-// A copy of Core's Stream crate that `scripts/sync-contract.sh` makes. It allows the lints that
-// this crate adds to Core's, and rustfmt skips it because its rewritten paths sort differently.
-// Its `proto` module is public in Core, and here `proto` re-exports its items.
+// `scripts/sync-contract.sh` copies this from Core, so it must stay byte-identical. It allows the
+// lints that this crate adds on top of Core's. rustfmt skips it because the changed paths sort in
+// a different order. Core makes its `proto` module public. Here `crate::proto` re-exports it.
 #[allow(unreachable_pub, clippy::cast_possible_truncation)]
 #[rustfmt::skip]
 mod contract;
