@@ -4,14 +4,12 @@
 use crate::{
     cluster::Migration,
     reads::{page, until_blocked, waiting},
-    support::{
-        Cluster, NoRequestId, Redis, append, create, describe, keys, read, reason, redis_store,
-    },
+    support::{Cluster, NoRequestId, Redis, append, create, describe, keys, read, reason, runtime},
 };
 use redis::aio::ConnectionLike;
 use std::{collections::BTreeSet, num::NonZeroUsize, sync::Arc};
 use temporalio_streams_redis::{
-    RedisServers, RedisStore, RedisStoreOptions, WaitForReplicas,
+    RedisServers, RedisStoreOptions, StreamRuntime, WaitForReplicas,
     proto::{ReadRecordsResponse, StreamErrorReason},
 };
 
@@ -91,15 +89,15 @@ async fn user(admin: &mut impl ConnectionLike, name: &str, keys: &str, rules: &[
     let _: () = acl.query_async(admin).await.unwrap();
 }
 
-fn store(servers: RedisServers, wait: Option<WaitForReplicas>) -> Arc<RedisStore> {
+fn store(servers: RedisServers, wait: Option<WaitForReplicas>) -> Arc<StreamRuntime> {
     let mut options = RedisStoreOptions::new(servers);
     options.key_prefix = PREFIX.parse().unwrap();
     options.wait = wait;
-    Arc::new(redis_store(options))
+    Arc::new(runtime(options))
 }
 
 /// Runs every call of the two roles on a Stream, each with the Store of its role.
-async fn run_roles(producer: &RedisStore, reader: &Arc<RedisStore>, blocks_on: &str) {
+async fn run_roles(producer: &StreamRuntime, reader: &Arc<StreamRuntime>, blocks_on: &str) {
     producer.create_no_id(create("s")).await.unwrap();
     let request = waiting("s", &[], 60);
     let waiting_reader = reader.clone();

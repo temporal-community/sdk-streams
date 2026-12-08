@@ -1,13 +1,13 @@
 //! Reads that wait for a Record.
 
 use crate::support::{
-    NoRequestId, Redis, admin, append, client, create, read, record, redis_store, standalone,
+    NoRequestId, Redis, admin, append, client, create, read, record, runtime, standalone,
 };
 use redis::aio::MultiplexedConnection;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use temporalio_streams_redis::{
-    RedisStore,
-    proto::{ReadRecordsRequest, ReadRecordsResponse, StreamRecord},
+    StreamRuntime,
+    proto::{ReadRecordsResponse, StreamRecord, sdk::ReadRecordsRequest},
 };
 use tokio::time::Instant;
 
@@ -63,7 +63,7 @@ pub(crate) fn page(offset: &[u8], data: &[u8]) -> ReadRecordsResponse {
 #[ignore = "needs Redis"]
 async fn a_waiting_read_wakes_on_an_append() {
     let redis = Redis::start(&[]);
-    let store = Arc::new(redis_store(standalone(redis.url())));
+    let store = Arc::new(runtime(standalone(redis.url())));
     store.create_no_id(create("s")).await.unwrap();
     let spawn = |request| {
         let store = store.clone();
@@ -103,7 +103,7 @@ async fn a_waiting_read_wakes_on_an_append() {
     // A read on a Store with the maximum `response_timeout` ends at its own deadline too.
     let mut patient = standalone(redis.url());
     patient.response_timeout = Duration::MAX;
-    let patient = redis_store(patient);
+    let patient = runtime(patient);
     let waited = patient.read_records(read_for_millis("quiet", 50)).await;
     assert_eq!(waited, Ok(ReadRecordsResponse::default()));
 }
@@ -121,7 +121,7 @@ async fn reads_over_the_connection_limit_still_get_their_records() {
     let redis = Redis::start(&[]);
     let mut options = standalone(redis.url());
     options.max_blocking_connections = NonZeroUsize::MIN;
-    let store: Arc<RedisStore> = Arc::new(redis_store(options));
+    let store: Arc<StreamRuntime> = Arc::new(runtime(options));
     store.create_no_id(create("s")).await.unwrap();
     let spawn = |request| {
         let store = store.clone();
@@ -166,7 +166,7 @@ async fn reads_over_the_connection_limit_still_get_their_records() {
 #[ignore = "needs Redis"]
 async fn a_read_with_no_limits_gets_a_page_of_the_default_size() {
     let redis = Redis::start(&[]);
-    let store = redis_store(standalone(redis.url()));
+    let store = runtime(standalone(redis.url()));
     // 1,100 Records in batches that end inside a page and inside a range of the read script.
     store.create_no_id(create("many")).await.unwrap();
     for batch in 0..11_u8 {
@@ -213,7 +213,7 @@ async fn bytes_sent(admin: &mut MultiplexedConnection) -> usize {
 async fn a_read_with_a_byte_limit_takes_little_more_from_redis() {
     let redis = Redis::start(&[]);
     let mut admin = redis.admin().await;
-    let store = redis_store(standalone(redis.url()));
+    let store = runtime(standalone(redis.url()));
     store.create_no_id(create("s")).await.unwrap();
     // 300 Records of 2 KiB, which is 30 times the limit of the read.
     let body = [7; 2048];

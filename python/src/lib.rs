@@ -6,8 +6,7 @@
     clippy::cast_possible_truncation
 )]
 
-//! The SDK has routed each call to this Store already, so it passes the encoded Store requests of
-//! the Stream API, which have the Stream id and no Store name.
+//! Python calls use the shared Stream runtime so request checks match Workflow calls.
 
 use prost::Message;
 use pyo3::{
@@ -22,8 +21,13 @@ use std::{
     time::Duration,
 };
 use temporalio_streams_redis::{
-    ClusterNodeUrl, KeyPrefix, RedisServers, RedisStoreError, RedisStoreOptions, RedisUrl,
-    StreamError, WaitForReplicas,
+    ClusterNodeUrl, CreateError, KeyPrefix, RedisServers, RedisStoreError, RedisStoreOptions,
+    RedisUrl, StreamError, StreamRuntime, WaitForReplicas,
+    proto::{
+        AppendRecordsRequest, CreateStreamRequest, CreateStreamResponse, DescribeStreamRequest,
+        ReadRecordsRequest, StreamErrorReason, sdk,
+    },
+    record::StoreLimits,
 };
 use tokio::runtime::{Builder, Runtime};
 
@@ -59,12 +63,13 @@ fn start_tokio() -> PyResult<()> {
     }
 }
 
-fn stream_error(error: StreamError) -> PyErr {
+fn stream_error<R: Into<StreamErrorReason>>(error: StreamError<R>) -> PyErr {
+    let reason: StreamErrorReason = error.reason.into();
     Python::attach(|py| {
         let raised = || -> PyResult<PyErr> {
             let class = py.import("temporalio.exceptions")?.getattr("StreamError")?;
             let kwargs = PyDict::new(py);
-            kwargs.set_item("reason", i32::from(error.reason))?;
+            kwargs.set_item("reason", i32::from(reason))?;
             Ok(PyErr::from_value(
                 class.call((error.message,), Some(&kwargs))?,
             ))
@@ -153,7 +158,7 @@ impl TryFrom<Options> for RedisStoreOptions {
 
 #[pyclass(frozen)]
 struct RedisStore {
-    store: Arc<temporalio_streams_redis::RedisStore>,
+    runtime: Arc<StreamRuntime>,
 }
 
 #[pymethods]
@@ -161,8 +166,13 @@ impl RedisStore {
     #[new]
     fn new(options: Options) -> PyResult<Self> {
         let store = temporalio_streams_redis::RedisStore::new(options.try_into()?);
+        // The SDK checks its configured batch limits before calling this bridge.
+        let limits = StoreLimits::UNBOUNDED;
         Ok(Self {
-            store: Arc::new(store.map_err(invalid)?),
+            runtime: Arc::new(StreamRuntime::new(
+                Arc::new(store.map_err(invalid)?),
+                limits,
+            )),
         })
     }
 
@@ -172,8 +182,17 @@ impl RedisStore {
         request: &[u8],
         request_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.call(py, request, |store, request| async move {
-            store.create_stream(request, request_id).await
+        self.call(py, request, |runtime, request| async move {
+            let CreateStreamRequest {
+                stream_id,
+                id_conflict_policy,
+            } = request;
+            let request = sdk::CreateStreamRequest {
+                new_stream_ref: stream_ref(stream_id),
+                id_conflict_policy,
+            };
+            let created = runtime.create_stream(request, request_id).await?.created;
+            Ok::<_, CreateError>(CreateStreamResponse { created })
         })
     }
 
@@ -183,27 +202,63 @@ impl RedisStore {
         request: &[u8],
         request_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.call(py, request, |store, request| async move {
-            store.append_records(request, request_id).await
+        self.call(py, request, |runtime, request| async move {
+            let AppendRecordsRequest {
+                stream_id,
+                producer,
+                records,
+            } = request;
+            let request = sdk::AppendRecordsRequest {
+                stream_ref: stream_ref(stream_id),
+                producer,
+                records,
+            };
+            runtime.append_records(request, request_id).await
         })
     }
 
     fn read_records<'py>(&self, py: Python<'py>, request: &[u8]) -> PyResult<Bound<'py, PyAny>> {
-        self.call(py, request, |store, request| async move {
-            store.read_records(request).await
+        self.call(py, request, |runtime, request| async move {
+            let ReadRecordsRequest {
+                stream_id,
+                after_offset,
+                max_records,
+                max_bytes,
+                wait,
+            } = request;
+            let request = sdk::ReadRecordsRequest {
+                stream_ref: stream_ref(stream_id),
+                after_offset,
+                max_records,
+                max_bytes,
+                wait,
+            };
+            runtime.read_records(request).await
         })
     }
 
     fn describe_stream<'py>(&self, py: Python<'py>, request: &[u8]) -> PyResult<Bound<'py, PyAny>> {
-        self.call(py, request, |store, request| async move {
-            store.describe_stream(request).await
+        self.call(py, request, |runtime, request| async move {
+            let DescribeStreamRequest { stream_id } = request;
+            let request = sdk::DescribeStreamRequest {
+                stream_ref: stream_ref(stream_id),
+            };
+            runtime.describe_stream(request).await
         })
     }
 }
 
+// Routing is complete, so the runtime reference needs no Store name.
+fn stream_ref(stream_id: String) -> Option<sdk::StreamRef> {
+    Some(sdk::StreamRef {
+        id: stream_id,
+        store: String::new(),
+    })
+}
+
 impl RedisStore {
     // Cancelling this future drops the Store call and releases its blocked connection.
-    fn call<'py, Request, Response, Operation, Call>(
+    fn call<'py, Request, Response, R, Operation, Call>(
         &self,
         py: Python<'py>,
         request: &[u8],
@@ -212,14 +267,15 @@ impl RedisStore {
     where
         Request: Message + Default,
         Response: Message,
-        Operation: FnOnce(Arc<temporalio_streams_redis::RedisStore>, Request) -> Call,
-        Call: Future<Output = Result<Response, StreamError>> + Send + 'static,
+        R: Into<StreamErrorReason>,
+        Operation: FnOnce(Arc<StreamRuntime>, Request) -> Call,
+        Call: Future<Output = Result<Response, StreamError<R>>> + Send + 'static,
     {
         start_tokio()?;
         let request = Request::decode(request).map_err(|error| {
             PyValueError::new_err(format!("The request is not its proto message: {error}"))
         })?;
-        let call = operation(self.store.clone(), request);
+        let call = operation(self.runtime.clone(), request);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             // Encode outside the GIL so Python can continue while Rust copies the response.
             let response = call.await.map_err(stream_error)?.encode_to_vec();

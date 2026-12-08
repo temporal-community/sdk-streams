@@ -17,12 +17,18 @@ use std::{
     time::{Duration, Instant},
 };
 use temporalio_streams_redis::{
-    RedisServers, RedisStore, RedisStoreOptions, StreamError,
+    AppendError, CreateError, RedisServers, RedisStore, RedisStoreOptions, StreamError,
+    StreamRuntime,
     proto::{
-        AppendRecord, AppendRecordsRequest, AppendRecordsResponse, ClientProducer,
-        CreateStreamRequest, CreateStreamResponse, DescribeStreamRequest, Payload, Producer,
-        ReadRecordsRequest, StreamErrorReason, StreamIdConflictPolicy, producer::Kind,
+        AppendRecord, AppendRecordsResponse, ClientProducer, Payload, Producer, StreamErrorReason,
+        StreamIdConflictPolicy,
+        producer::Kind,
+        sdk::{
+            AppendRecordsRequest, CreateStreamRequest, CreateStreamResponse, DescribeStreamRequest,
+            ReadRecordsRequest, StreamRef,
+        },
     },
+    record::StoreLimits,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -214,8 +220,10 @@ pub(crate) fn standalone(url: impl AsRef<str>) -> RedisStoreOptions {
     RedisStoreOptions::new(RedisServers::Standalone(url.as_ref().parse().unwrap()))
 }
 
-pub(crate) fn redis_store(options: RedisStoreOptions) -> RedisStore {
-    RedisStore::new(options).unwrap()
+/// Returns the Store of `options` behind the runtime, as every caller uses it.
+pub(crate) fn runtime(options: RedisStoreOptions) -> StreamRuntime {
+    let store = RedisStore::new(options).unwrap();
+    StreamRuntime::new(Arc::new(store), StoreLimits::default())
 }
 
 /// A create and an append with an empty request id, so neither is a retry or a resend of another
@@ -224,26 +232,26 @@ pub(crate) trait NoRequestId {
     async fn create_no_id(
         &self,
         request: CreateStreamRequest,
-    ) -> Result<CreateStreamResponse, StreamError>;
+    ) -> Result<CreateStreamResponse, CreateError>;
 
     async fn append_no_id(
         &self,
         request: AppendRecordsRequest,
-    ) -> Result<AppendRecordsResponse, StreamError>;
+    ) -> Result<AppendRecordsResponse, AppendError>;
 }
 
-impl NoRequestId for RedisStore {
+impl NoRequestId for StreamRuntime {
     async fn create_no_id(
         &self,
         request: CreateStreamRequest,
-    ) -> Result<CreateStreamResponse, StreamError> {
+    ) -> Result<CreateStreamResponse, CreateError> {
         self.create_stream(request, String::new()).await
     }
 
     async fn append_no_id(
         &self,
         request: AppendRecordsRequest,
-    ) -> Result<AppendRecordsResponse, StreamError> {
+    ) -> Result<AppendRecordsResponse, AppendError> {
         self.append_records(request, String::new()).await
     }
 }
@@ -289,8 +297,10 @@ pub(crate) async fn snapshot(
 }
 
 /// Returns the reason of a failed call, or panics for a call that succeeded.
-pub(crate) fn reason<T: std::fmt::Debug>(result: Result<T, StreamError>) -> StreamErrorReason {
-    result.map_err(|error| error.reason).unwrap_err()
+pub(crate) fn reason<T: std::fmt::Debug, R: Into<StreamErrorReason>>(
+    result: Result<T, StreamError<R>>,
+) -> StreamErrorReason {
+    result.map_err(|error| error.reason.into()).unwrap_err()
 }
 
 pub(crate) fn client(id: &str) -> Producer {
@@ -311,22 +321,33 @@ pub(crate) fn record(data: &[u8]) -> AppendRecord {
     }
 }
 
+/// Returns the ref of the Stream `stream_id`, with no Store name.
+pub(crate) fn stream_ref(stream_id: &str) -> Option<StreamRef> {
+    Some(StreamRef {
+        id: stream_id.to_string(),
+        store: String::new(),
+    })
+}
+
 pub(crate) fn create(stream_id: &str) -> CreateStreamRequest {
     CreateStreamRequest {
-        stream_id: stream_id.to_string(),
+        new_stream_ref: stream_ref(stream_id),
         id_conflict_policy: StreamIdConflictPolicy::Fail as i32,
     }
 }
 
-/// Returns the answer of a create that made its Stream.
-pub(crate) fn made() -> CreateStreamResponse {
-    CreateStreamResponse { created: true }
+/// Returns the answer of a create that made its Stream, which has the ref of the request.
+pub(crate) fn made(request: &CreateStreamRequest) -> CreateStreamResponse {
+    CreateStreamResponse {
+        stream_ref: request.new_stream_ref.clone(),
+        created: true,
+    }
 }
 
 /// Returns an append of `records` by a client.
 pub(crate) fn append(stream_id: &str, records: &[&[u8]]) -> AppendRecordsRequest {
     AppendRecordsRequest {
-        stream_id: stream_id.to_string(),
+        stream_ref: stream_ref(stream_id),
         producer: Some(client("client:test")),
         records: records.iter().map(|data| record(data)).collect(),
     }
@@ -334,7 +355,7 @@ pub(crate) fn append(stream_id: &str, records: &[&[u8]]) -> AppendRecordsRequest
 
 pub(crate) fn read(stream_id: &str, after_offset: &[u8]) -> ReadRecordsRequest {
     ReadRecordsRequest {
-        stream_id: stream_id.to_string(),
+        stream_ref: stream_ref(stream_id),
         after_offset: after_offset.to_vec(),
         ..Default::default()
     }
@@ -342,7 +363,7 @@ pub(crate) fn read(stream_id: &str, after_offset: &[u8]) -> ReadRecordsRequest {
 
 pub(crate) fn describe(stream_id: &str) -> DescribeStreamRequest {
     DescribeStreamRequest {
-        stream_id: stream_id.to_string(),
+        stream_ref: stream_ref(stream_id),
     }
 }
 

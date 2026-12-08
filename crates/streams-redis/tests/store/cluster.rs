@@ -4,12 +4,14 @@
 use crate::{
     reads::{page, until_blocked, waiting},
     support::{
-        Cluster, NoRequestId, Redis, Rng, append, create, describe, keys, read, reason,
-        redis_store, seeds, standalone,
+        Cluster, NoRequestId, Redis, Rng, append, create, describe, keys, read, reason, runtime,
+        seeds, standalone,
     },
 };
 use std::{sync::Arc, time::Duration};
-use temporalio_streams_redis::{RedisServers, RedisStoreOptions, proto::StreamErrorReason};
+use temporalio_streams_redis::{
+    AnyReason, CreateReason, RedisServers, RedisStoreOptions, proto::StreamErrorReason,
+};
 
 const PREFIX: &str = "temporal-streams";
 
@@ -36,7 +38,7 @@ async fn a_null_endpoint_uses_the_host_of_the_seed_that_answered() {
     };
     let unreachable_seed = format!("redis://127.0.0.2:{}", cluster.seed_port());
     rest.push(std::mem::replace(first, unreachable_seed.parse().unwrap()));
-    let store = Arc::new(redis_store(options));
+    let store = Arc::new(runtime(options));
     store.create_no_id(create("s")).await.unwrap();
     let reader = store.clone();
     let read = tokio::spawn(async move { reader.read_records(waiting("s", &[], 60)).await });
@@ -51,7 +53,7 @@ async fn a_null_endpoint_uses_the_host_of_the_seed_that_answered() {
 #[ignore = "needs Redis"]
 async fn a_waiting_read_blocks_on_the_node_of_its_stream() {
     let cluster = Cluster::start().await;
-    let store = Arc::new(redis_store(cluster.options()));
+    let store = Arc::new(runtime(cluster.options()));
     // The characters of a hash tag and of the Store's own escapes, and one that isn't ASCII.
     let characters = ['a', '7', '{', '}', '%', ':', '-', 'é'];
     for seed in seeds(1) {
@@ -83,7 +85,7 @@ async fn a_waiting_read_blocks_on_the_node_of_its_stream() {
 #[ignore = "needs Redis"]
 async fn a_cluster_resend_of_one_call_writes_once() {
     let cluster = Cluster::start().await;
-    let store = redis_store(cluster.options());
+    let store = runtime(cluster.options());
     store.create_no_id(create("s")).await.unwrap();
     // The node has the append script after this call, so the next append runs at its first try.
     store.append_no_id(append("s", &[b"a"])).await.unwrap();
@@ -178,7 +180,7 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     let mut options = cluster.options();
     // The cluster connection tries a call again for most of this time.
     options.response_timeout = Duration::from_secs(1);
-    let store = Arc::new(redis_store(options));
+    let store = Arc::new(runtime(options));
     let unavailable = StreamErrorReason::StoreUnavailable;
     store.create_no_id(create("s")).await.unwrap();
     store.append_no_id(append("s", &[b"a"])).await.unwrap();
@@ -201,7 +203,7 @@ async fn a_stream_is_served_while_its_slot_migrates() {
             .append_no_id(append(&fresh, &[b"x"]))
             .await
             .unwrap_err();
-        assert_eq!(error.reason, unavailable);
+        assert_eq!(StreamErrorReason::from(error.reason), unavailable);
         // The outage has the answer of Redis, and not only a timeout of the client.
         assert!(error.message.contains("TRYAGAIN"), "{error}");
         let empty = store.describe_stream(describe(&fresh)).await.unwrap();
@@ -255,12 +257,15 @@ async fn the_wrong_kind_of_servers_is_an_outage_that_says_its_cause() {
         }
         id += 1;
     }
-    let one_server = redis_store(standalone(node.url()));
+    let one_server = runtime(standalone(node.url()));
     let error = one_server
         .create_no_id(create(&id.to_string()))
         .await
         .unwrap_err();
-    assert_eq!(error.reason, StreamErrorReason::StoreUnavailable);
+    assert_eq!(
+        error.reason,
+        CreateReason::Other(AnyReason::StoreUnavailable)
+    );
     assert!(
         error.message.contains("needs `RedisServers::Cluster`"),
         "{error}"
@@ -271,6 +276,6 @@ async fn the_wrong_kind_of_servers_is_an_outage_that_says_its_cause() {
         first: redis.url().parse().unwrap(),
         rest: Vec::new(),
     });
-    let created = redis_store(options).create_no_id(create("s")).await;
+    let created = runtime(options).create_no_id(create("s")).await;
     assert_eq!(reason(created), StreamErrorReason::StoreUnavailable);
 }

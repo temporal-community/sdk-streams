@@ -496,8 +496,8 @@ async fn until(deadline: Option<Instant>) {
 mod tests {
     use super::*;
     use crate::{
-        RedisStore, RedisStoreOptions,
-        proto::{CreateStreamRequest, StreamErrorReason},
+        AnyReason, CreateReason, RedisStore, RedisStoreOptions, StreamStore,
+        proto::CreateStreamRequest,
     };
     use std::{
         future::{pending, ready},
@@ -529,7 +529,7 @@ mod tests {
         .expect("the first create must use the configured timeout");
         assert_eq!(
             result.unwrap_err().reason,
-            StreamErrorReason::StoreUnavailable
+            CreateReason::Other(AnyReason::StoreUnavailable)
         );
     }
 

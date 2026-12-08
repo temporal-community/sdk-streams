@@ -107,7 +107,6 @@ impl ToRedisArgs for Fence {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum Existing {
     Fail,
     Use,
@@ -228,12 +227,10 @@ impl FromRedisValue for Appended {
     fn from_redis_value(value: Value) -> Result<Self, ParsingError> {
         let (ms, first_seq, last_seq) = from_redis_value(value)?;
         let id = |seq| EntryId { ms, seq };
-        let (first, last) = (id(first_seq), id(last_seq));
-        // An empty offset is the start of a Stream, and no Record has it.
-        if first == EntryId::ZERO || first_seq > last_seq {
-            return Err(format!("The append script answered the ids {first} and {last}").into());
-        }
-        Ok(Self { first, last })
+        Ok(Self {
+            first: id(first_seq),
+            last: id(last_seq),
+        })
     }
 }
 
@@ -277,20 +274,12 @@ pub(crate) struct Page {
 
 impl FromRedisValue for Page {
     fn from_redis_value(value: Value) -> Result<Self, ParsingError> {
-        let (entries, earlier, expires_in): (Vec<LogEntry>, Option<Vec<u8>>, Option<u64>) =
+        let (entries, earlier, expires_in): (_, Option<Vec<u8>>, Option<u64>) =
             from_redis_value(value)?;
-        let earlier = earlier.as_deref().map(decode).transpose()?;
-        // Each Record of a page must have its Producer, and the later ones take the first one's.
-        if let Some(first) = entries.first()
-            && first.producer.is_none()
-            && earlier.is_none()
-        {
-            return Err(format!("The read script answered no Producer for {}", first.id).into());
-        }
         Ok(Self {
             expires_in: expires_in.map(Duration::from_millis),
             entries,
-            earlier,
+            earlier: earlier.as_deref().map(decode).transpose()?,
         })
     }
 }
@@ -319,22 +308,5 @@ mod tests {
         assert!(entry("p", "x").is_err());
         let short = value(b"*2\r\n$3\r\n5-0\r\n*2\r\n$1\r\np\r\n$0\r\n\r\n");
         assert!(LogEntry::from_redis_value(short).is_err());
-        // The `<ms>`, the first `<seq>` and the last `<seq>` of a batch.
-        let appended = |ms: u64, first: u64, last: u64| {
-            let wire = format!("*3\r\n:{ms}\r\n:{first}\r\n:{last}\r\n");
-            Appended::from_redis_value(value(wire.as_bytes()))
-        };
-        assert!(appended(0, 1, 1).is_ok_and(|batch| batch.first.offset().len() == 16));
-        assert!(appended(5, 0, 2).is_ok());
-        assert!(appended(0, 0, 0).is_err());
-        assert!(appended(5, 2, 1).is_err());
-        // A page that starts with a later entry of a batch needs the Producer of the batch.
-        let page = |earlier: &str| {
-            let entry = "*2\r\n$3\r\n5-1\r\n*4\r\n$1\r\nb\r\n$1\r\n0\r\n$1\r\nr\r\n$0\r\n\r\n";
-            let wire = format!("*3\r\n*1\r\n{entry}{earlier}$-1\r\n");
-            Page::from_redis_value(value(wire.as_bytes()))
-        };
-        assert!(page("$0\r\n\r\n").is_ok_and(|page| page.earlier.is_some()));
-        assert!(page("$-1\r\n").is_err());
     }
 }
