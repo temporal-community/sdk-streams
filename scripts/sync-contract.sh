@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Copies the Stream contract of an sdk-rust Core release, such as `CORE_TAG=core-v0.13.0`. The
-# `temporalio-streams` source goes to `crates/streams-redis/src/contract`. The Store protos that
-# the release compiles go to `crates/streams-redis/protos`. `crates/streams-redis/CORE_REF` gets
-# the tag and its commit. Without `CORE_TAG`, the script checks that the tag still names the
-# recorded commit, and copies that commit again. Then `git diff` shows if the copies still match.
+# Copies the Stream contract of sdk-rust at a Core release tag, such as `CORE_TAG=core-v0.13.0`,
+# or at a commit, such as `CORE_COMMIT=<40-hex sha>`. The `temporalio-streams` source goes to
+# `crates/streams-redis/src/contract`. The Store protos that it compiles go to
+# `crates/streams-redis/protos`. `crates/streams-redis/CORE_REF` gets the tag and its commit, or
+# only the commit. With neither variable, the script copies the recorded commit again. If
+# `CORE_REF` has a tag, it first checks that the tag still names that commit. Then `git diff`
+# shows if the copies still match.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -11,30 +13,52 @@ crate=$root/crates/streams-redis
 contract=$crate/src/contract
 protos=$crate/protos
 upstream=https://github.com/temporalio/sdk-rust
-# `read` fails at a last line without a newline, but it still sets the fields. The check below
-# catches a file without a commit.
+# GitHub fetches a commit only by its full id.
+full_commit() {
+  [[ $1 =~ ^[0-9a-f]{40}$ ]]
+}
 tag='' commit=''
-read -r tag commit <"$crate/CORE_REF" || true
-if [ -n "${CORE_TAG:-}" ]; then
+if [ -n "${CORE_TAG:-}" ] && [ -n "${CORE_COMMIT:-}" ]; then
+  echo "Set CORE_TAG or CORE_COMMIT, not both" >&2
+  exit 1
+elif [ -n "${CORE_TAG:-}" ]; then
   tag=$CORE_TAG
   ref=refs/tags/$tag
+elif [ -n "${CORE_COMMIT:-}" ]; then
+  if ! full_commit "$CORE_COMMIT"; then
+    echo "CORE_COMMIT must be a 40-hex commit, but it's '$CORE_COMMIT'" >&2
+    exit 1
+  fi
+  ref=$CORE_COMMIT
 else
-  if [[ ! $commit =~ ^[0-9a-f]{40}$ ]]; then
-    echo "CORE_REF must have a tag and a 40-hex commit, but its commit is '$commit'" >&2
+  # `read` fails at a last line without a newline, but it still sets the fields. The check below
+  # catches a file without a commit.
+  first='' second=''
+  read -r first second <"$crate/CORE_REF" || true
+  if [ -n "$second" ]; then
+    tag=$first commit=$second
+  else
+    commit=$first
+  fi
+  if ! full_commit "$commit"; then
+    echo "CORE_REF must have a 40-hex commit after an optional tag, but its commit is" \
+      "'$commit'" >&2
     exit 1
   fi
   # A moved tag no longer names the copied code. For an annotated tag, the peeled `^{}` line
   # has the commit.
-  tagged=$(git ls-remote "$upstream" "refs/tags/$tag^{}" "refs/tags/$tag" | awk '
-    NR == 1 { first = $1 }
-    $2 ~ /\^\{\}$/ { peeled = $1 }
-    END { print (peeled != "" ? peeled : first) }')
-  if [ -z "$tagged" ]; then
-    echo "sdk-rust has no tag $tag, which CORE_REF names" >&2
-    exit 1
-  elif [ "$tagged" != "$commit" ]; then
-    echo "Tag $tag of sdk-rust names '$tagged', but CORE_REF has $commit" >&2
-    exit 1
+  if [ -n "$tag" ]; then
+    tagged=$(git ls-remote "$upstream" "refs/tags/$tag^{}" "refs/tags/$tag" | awk '
+      NR == 1 { first = $1 }
+      $2 ~ /\^\{\}$/ { peeled = $1 }
+      END { print (peeled != "" ? peeled : first) }')
+    if [ -z "$tagged" ]; then
+      echo "sdk-rust has no tag $tag, which CORE_REF names" >&2
+      exit 1
+    elif [ "$tagged" != "$commit" ]; then
+      echo "Tag $tag of sdk-rust names '$tagged', but CORE_REF has $commit" >&2
+      exit 1
+    fi
   fi
   ref=$commit
 fi
@@ -106,4 +130,5 @@ for file in "${files[@]}"; do
   mkdir -p "$protos/$(dirname "$file")"
   cp "$api/$file" "$protos/$file"
 done
-echo "$tag $(git -C "$checkout" rev-parse HEAD)" >"$crate/CORE_REF"
+copied=$(git -C "$checkout" rev-parse HEAD)
+echo "${tag:+$tag }$copied" >"$crate/CORE_REF"

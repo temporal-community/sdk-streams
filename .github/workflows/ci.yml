@@ -25,7 +25,7 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
-      # The copies must match the Core commit in `CORE_REF`.
+      # The copies must match the sdk-rust commit in `CORE_REF`, and its tag if it has one.
       - run: scripts/sync-contract.sh && git diff --exit-code && test -z "$(git status --porcelain)"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --tests -- -D warnings
