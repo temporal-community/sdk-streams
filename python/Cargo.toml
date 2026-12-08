@@ -15,9 +15,8 @@ name = "temporalio_streams_redis_native"
 crate-type = ["cdylib"]
 
 [features]
-default = ["tls-ring"]
-# The TLS features of the Redis crate. A build has one of them.
-tls-ring = ["temporalio-streams-redis/tls-ring"]
+default = ["tls-aws-lc"]
+# The TLS features of the Redis crate.
 tls-aws-lc = ["temporalio-streams-redis/tls-aws-lc", "dep:rustls"]
 fips = ["tls-aws-lc", "temporalio-streams-redis/fips"]
 
@@ -26,7 +25,7 @@ prost = { workspace = true }
 pyo3 = { version = "0.29", features = ["abi3-py311", "extension-module"] }
 pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"] }
 # Only with `tls-aws-lc`. The module doesn't call it. Its feature makes `aws-lc-rs` the one TLS
-# provider of the build, which rustls then uses. A `tls-ring` build has `ring` as its one provider.
+# provider of the build, which rustls then uses.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"], optional = true }
 temporalio-streams = { workspace = true }
 temporalio-streams-redis = { path = "../crates/streams-redis", default-features = false }

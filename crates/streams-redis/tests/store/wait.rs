@@ -80,7 +80,7 @@ async fn a_write_waits_for_its_replicas() {
     assert_eq!(created, Ok(made(&other)));
     let found = after_outage(|| fourth.create_no_id(found.clone())).await;
     let existing = CreateStreamResponse {
-        r#ref: stream_ref("other"),
+        stream_ref: stream_ref("other"),
         created: false,
     };
     assert_eq!(found, Ok(existing));

@@ -11,10 +11,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The commit of sdk-rust `main` whose `temporalio-streams` matches the Python SDK below, until a
-  # release has the crate. A commit doesn't move, so a later change on `main` can't break CI.
+  # The commit of the sdk-rust `core-v0.13.0` release. That release doesn't publish
+  # `temporalio-streams`, so the crate comes from Git until a release does. A commit doesn't move,
+  # so a later change in sdk-rust can't break CI.
   SDK_RUST_GIT: https://github.com/temporalio/sdk-rust
-  SDK_RUST_REF: 902ffaa666070900a9a950090fb21c50d7f24104
+  SDK_RUST_REF: 7b3b3f47bfa49240a5bb07ed328ab277860ad3f6
 
 jobs:
   lint:

@@ -234,7 +234,7 @@ impl<C: ConnectionLike> Run<C> {
         match self.rng.below(100) {
             0..10 => Call::Create(
                 CreateStreamRequest {
-                    stream_ref,
+                    new_stream_ref: stream_ref,
                     id_conflict_policy: self.rng.below(3) as i32,
                 },
                 self.rng.pick(&["", "c1", "c2"]).to_string(),
@@ -243,7 +243,7 @@ impl<C: ConnectionLike> Run<C> {
                 let (request, request_id) = self.next_append(stream_ref);
                 Call::Append(request, request_id)
             }
-            59..66 => Call::Describe(DescribeStreamRequest { r#ref: stream_ref }),
+            59..66 => Call::Describe(DescribeStreamRequest { stream_ref }),
             66..68 => Call::LoseLog(stream_id),
             68..70 => Call::StepClockBack(stream_id),
             _ => {
@@ -266,7 +266,7 @@ impl<C: ConnectionLike> Run<C> {
                     max_records: self.rng.below(6) as i32,
                     max_bytes: max_bytes as i64,
                     wait: None,
-                    r#ref: stream_ref,
+                    stream_ref,
                 })
             }
         }
@@ -289,7 +289,7 @@ impl<C: ConnectionLike> Run<C> {
         let append = match recent.is_empty() || self.rng.chance(60) {
             true => (
                 AppendRecordsRequest {
-                    r#ref: stream_ref,
+                    stream_ref,
                     producer: Some(producer(&mut self.rng)),
                     records,
                 },
@@ -348,10 +348,10 @@ impl<C: ConnectionLike> Run<C> {
     /// Makes the fault of a call that is one, and returns the Stream of any other call.
     async fn apply_fault(&mut self, call: &Call) -> Option<String> {
         let stream_ref = match call {
-            Call::Create(request, _) => &request.stream_ref,
-            Call::Append(request, _) => &request.r#ref,
-            Call::Read(request) => &request.r#ref,
-            Call::Describe(request) => &request.r#ref,
+            Call::Create(request, _) => &request.new_stream_ref,
+            Call::Append(request, _) => &request.stream_ref,
+            Call::Read(request) => &request.stream_ref,
+            Call::Describe(request) => &request.stream_ref,
             Call::LoseLog(stream_id) => {
                 let known = self.known.get_mut(stream_id).unwrap();
                 let [_, log, ..] = keys(&self.prefix, stream_id);
@@ -401,11 +401,11 @@ impl<C: ConnectionLike> Run<C> {
             Call::Create(request, request_id) => {
                 let known = self
                     .known
-                    .get_mut(id_of(request.stream_ref.as_ref()))
+                    .get_mut(id_of(request.new_stream_ref.as_ref()))
                     .unwrap();
                 let created = |created| {
                     Answer::Created(CreateStreamResponse {
-                        r#ref: request.stream_ref.clone(),
+                        stream_ref: request.new_stream_ref.clone(),
                         created,
                     })
                 };
@@ -423,7 +423,7 @@ impl<C: ConnectionLike> Run<C> {
                 }
             }
             Call::Append(request, request_id) => {
-                let known = &self.known[id_of(request.r#ref.as_ref())];
+                let known = &self.known[id_of(request.stream_ref.as_ref())];
                 if known.created_by.is_none() {
                     return refused(StreamErrorReason::NotFound);
                 }
@@ -444,7 +444,7 @@ impl<C: ConnectionLike> Run<C> {
                 Expected::NewBatch
             }
             Call::Describe(request) => {
-                let known = &self.known[id_of(request.r#ref.as_ref())];
+                let known = &self.known[id_of(request.stream_ref.as_ref())];
                 if known.created_by.is_none() {
                     return refused(StreamErrorReason::NotFound);
                 }
@@ -453,7 +453,7 @@ impl<C: ConnectionLike> Run<C> {
                 }))
             }
             Call::Read(request) => {
-                let known = &self.known[id_of(request.r#ref.as_ref())];
+                let known = &self.known[id_of(request.stream_ref.as_ref())];
                 let after = &request.after_offset;
                 if !after.is_empty() && after.len() != 16 {
                     return refused(StreamErrorReason::InvalidArgument);
@@ -518,7 +518,10 @@ impl<C: ConnectionLike> Run<C> {
         else {
             panic!("the Store didn't write the batch: {answer:?}. {context}");
         };
-        let known = self.known.get_mut(id_of(request.r#ref.as_ref())).unwrap();
+        let known = self
+            .known
+            .get_mut(id_of(request.stream_ref.as_ref()))
+            .unwrap();
         let producer = request.producer.as_ref().unwrap();
         let first = &appended.first_offset;
         assert!(first.len() == 16 && *first > known.newest(), "{context}");
@@ -555,7 +558,7 @@ impl<C: ConnectionLike> Run<C> {
         let mut records = Vec::new();
         loop {
             let request = ReadRecordsRequest {
-                r#ref: crate::support::stream_ref(stream_id),
+                stream_ref: crate::support::stream_ref(stream_id),
                 after_offset: after,
                 max_records: self.rng.below(5) as i32,
                 ..Default::default()
@@ -598,7 +601,7 @@ fn page(known: &Known, request: &ReadRecordsRequest) -> ReadRecordsResponse {
 /// Returns the read that the runtime gives the Store for an SDK read, which has only the id.
 fn store_read(request: &ReadRecordsRequest) -> proto::ReadRecordsRequest {
     proto::ReadRecordsRequest {
-        stream_id: id_of(request.r#ref.as_ref()).to_string(),
+        stream_id: id_of(request.stream_ref.as_ref()).to_string(),
         after_offset: request.after_offset.clone(),
         max_records: request.max_records,
         max_bytes: request.max_bytes,

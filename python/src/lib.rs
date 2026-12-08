@@ -191,7 +191,7 @@ impl RedisStore {
                 id_conflict_policy,
             } = request;
             let request = sdk::CreateStreamRequest {
-                stream_ref: stream_ref(stream_id),
+                new_stream_ref: stream_ref(stream_id),
                 id_conflict_policy,
             };
             let created = runtime.create_stream(request, request_id).await?.created;
@@ -212,7 +212,7 @@ impl RedisStore {
                 records,
             } = request;
             let request = sdk::AppendRecordsRequest {
-                r#ref: stream_ref(stream_id),
+                stream_ref: stream_ref(stream_id),
                 producer,
                 records,
             };
@@ -230,7 +230,7 @@ impl RedisStore {
                 wait,
             } = request;
             let request = sdk::ReadRecordsRequest {
-                r#ref: stream_ref(stream_id),
+                stream_ref: stream_ref(stream_id),
                 after_offset,
                 max_records,
                 max_bytes,
@@ -244,7 +244,7 @@ impl RedisStore {
         self.call(py, request, |runtime, request| async move {
             let DescribeStreamRequest { stream_id } = request;
             let request = sdk::DescribeStreamRequest {
-                r#ref: stream_ref(stream_id),
+                stream_ref: stream_ref(stream_id),
             };
             runtime.describe_stream(request).await
         })

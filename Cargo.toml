@@ -12,7 +12,7 @@ license-file = "LICENSE.txt"
 prost = "0.14"
 # A lang bridge patches both to the copies in its `sdk-core` submodule, so that each type exists
 # once.
-temporalio-common = { version = "1.2", default-features = false }
+temporalio-common = { version = "1.4", default-features = false }
 temporalio-streams = "0.1"
 
 [workspace.lints.rust]

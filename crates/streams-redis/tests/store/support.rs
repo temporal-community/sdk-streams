@@ -332,7 +332,7 @@ pub(crate) fn stream_ref(stream_id: &str) -> Option<StreamRef> {
 
 pub(crate) fn create(stream_id: &str) -> CreateStreamRequest {
     CreateStreamRequest {
-        stream_ref: stream_ref(stream_id),
+        new_stream_ref: stream_ref(stream_id),
         id_conflict_policy: StreamIdConflictPolicy::Fail as i32,
     }
 }
@@ -340,7 +340,7 @@ pub(crate) fn create(stream_id: &str) -> CreateStreamRequest {
 /// Returns the answer of a create that made its Stream, which has the ref of the request.
 pub(crate) fn made(request: &CreateStreamRequest) -> CreateStreamResponse {
     CreateStreamResponse {
-        r#ref: request.stream_ref.clone(),
+        stream_ref: request.new_stream_ref.clone(),
         created: true,
     }
 }
@@ -348,7 +348,7 @@ pub(crate) fn made(request: &CreateStreamRequest) -> CreateStreamResponse {
 /// Returns an append of `records` by a client.
 pub(crate) fn append(stream_id: &str, records: &[&[u8]]) -> AppendRecordsRequest {
     AppendRecordsRequest {
-        r#ref: stream_ref(stream_id),
+        stream_ref: stream_ref(stream_id),
         producer: Some(client("client:test")),
         records: records.iter().map(|data| record(data)).collect(),
     }
@@ -356,7 +356,7 @@ pub(crate) fn append(stream_id: &str, records: &[&[u8]]) -> AppendRecordsRequest
 
 pub(crate) fn read(stream_id: &str, after_offset: &[u8]) -> ReadRecordsRequest {
     ReadRecordsRequest {
-        r#ref: stream_ref(stream_id),
+        stream_ref: stream_ref(stream_id),
         after_offset: after_offset.to_vec(),
         ..Default::default()
     }
@@ -364,7 +364,7 @@ pub(crate) fn read(stream_id: &str, after_offset: &[u8]) -> ReadRecordsRequest {
 
 pub(crate) fn describe(stream_id: &str) -> DescribeStreamRequest {
     DescribeStreamRequest {
-        r#ref: stream_ref(stream_id),
+        stream_ref: stream_ref(stream_id),
     }
 }
 

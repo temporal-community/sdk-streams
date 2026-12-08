@@ -12,10 +12,8 @@ keywords = ["temporal", "workflow", "streams", "redis"]
 categories = ["development-tools"]
 
 [features]
-default = ["tls-ring"]
-# The TLS providers of the sdk-rust crates. A FIPS build uses `tls-aws-lc` with no default features,
-# so that no crate in the build depends on `ring`.
-tls-ring = ["temporalio-common/tls-ring"]
+default = ["tls-aws-lc"]
+# The TLS provider of the sdk-rust crates, which use AWS-LC since Core 0.13.0.
 tls-aws-lc = ["temporalio-common/tls-aws-lc"]
 # Turns on `tls-aws-lc` and the FIPS mode of `aws-lc-rs`, so that the shared rustls provider links
 # `aws-lc-fips-sys`.
