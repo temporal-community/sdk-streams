@@ -1839,7 +1839,7 @@ dependencies = [
 [[package]]
 name = "temporalio-common"
 version = "1.4.0"
-source = "git+https://github.com/temporalio/sdk-rust?rev=7b3b3f47bfa49240a5bb07ed328ab277860ad3f6#7b3b3f47bfa49240a5bb07ed328ab277860ad3f6"
+source = "git+https://github.com/temporalio/sdk-rust?tag=core-v0.13.0#7b3b3f47bfa49240a5bb07ed328ab277860ad3f6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1866,7 +1866,7 @@ dependencies = [
 [[package]]
 name = "temporalio-common-wasm"
 version = "1.4.0"
-source = "git+https://github.com/temporalio/sdk-rust?rev=7b3b3f47bfa49240a5bb07ed328ab277860ad3f6#7b3b3f47bfa49240a5bb07ed328ab277860ad3f6"
+source = "git+https://github.com/temporalio/sdk-rust?tag=core-v0.13.0#7b3b3f47bfa49240a5bb07ed328ab277860ad3f6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1890,7 +1890,7 @@ dependencies = [
 [[package]]
 name = "temporalio-protos"
 version = "0.13.0"
-source = "git+https://github.com/temporalio/sdk-rust?rev=7b3b3f47bfa49240a5bb07ed328ab277860ad3f6#7b3b3f47bfa49240a5bb07ed328ab277860ad3f6"
+source = "git+https://github.com/temporalio/sdk-rust?tag=core-v0.13.0#7b3b3f47bfa49240a5bb07ed328ab277860ad3f6"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1912,7 +1912,7 @@ dependencies = [
 [[package]]
 name = "temporalio-streams"
 version = "0.1.0"
-source = "git+https://github.com/temporalio/sdk-rust?rev=7b3b3f47bfa49240a5bb07ed328ab277860ad3f6#7b3b3f47bfa49240a5bb07ed328ab277860ad3f6"
+source = "git+https://github.com/temporalio/sdk-rust?tag=core-v0.13.0#7b3b3f47bfa49240a5bb07ed328ab277860ad3f6"
 dependencies = [
  "enum-iterator",
  "futures-util",

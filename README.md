@@ -50,8 +50,8 @@ each Workflow that reads the Stream is deleted. Expired Records cannot be recove
 ## Building
 
 - `temporalio-streams` is unreleased. Before building, run
-  `SDK_RUST_REF=7b3b3f47bfa49240a5bb07ed328ab277860ad3f6 scripts/patch-sdk-rust.sh`.
-  That is the commit of the sdk-rust `core-v0.13.0` release, which CI uses. Use `SDK_RUST_PATH` for a local `sdk-rust`
+  `SDK_RUST_REF=core-v0.13.0 scripts/patch-sdk-rust.sh`.
+  That is the Core release that CI uses. Use `SDK_RUST_PATH` for a local `sdk-rust`
   checkout.
 - A bridge that builds sdk-rust from its `sdk-core` submodule patches `temporalio-common` and
   `temporalio-streams` to those copies in `[patch.crates-io]`, so that each type exists once.

@@ -11,11 +11,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The commit of the sdk-rust `core-v0.13.0` release. That release doesn't publish
-  # `temporalio-streams`, so the crate comes from Git until a release does. A commit doesn't move,
-  # so a later change in sdk-rust can't break CI.
+  # The Core release to build against. Core releases don't publish `temporalio-streams` yet, so the
+  # crate comes from the release tag in Git.
   SDK_RUST_GIT: https://github.com/temporalio/sdk-rust
-  SDK_RUST_REF: 7b3b3f47bfa49240a5bb07ed328ab277860ad3f6
+  SDK_RUST_REF: core-v0.13.0
 
 jobs:
   lint:
