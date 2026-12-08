@@ -2,9 +2,11 @@
 
 Experimental.
 
-`temporalio-streams-redis` is the Redis Store of Temporal Streams, written in Rust. `RedisStore`
-implements the `StreamStore` trait of the Stream contract of Temporal's Core SDK. The crate has its
-own copy of that contract. It needs Redis 7.0 or later.
+`temporalio-streams-redis` is the Redis Store of Temporal Streams, written in Rust. It needs Redis
+7.0 or later. The crate has its own copy of the Stream contract of Temporal's Core SDK.
+`RedisStore` implements the `StreamStore` trait of that copy, not `temporalio_streams::StreamStore`.
+They're separate types, so a Rust bridge can't pass the Store to Core's `StreamRuntime`. Core and
+the Store exchange encoded protos instead.
 
 The unreleased [Python package](python/README.md) exposes `RedisStreamStore`.
 
@@ -59,12 +61,14 @@ each Workflow that reads the Stream is deleted. Expired Records cannot be recove
   [sdk-rust](https://github.com/temporalio/sdk-rust). `crates/streams-redis/CORE_REF` has the tag
   and the commit of that release. `crates/streams-redis/src/contract` is its `temporalio-streams`
   crate, with paths changed to fit a module. `crates/streams-redis/protos` has the Stream protos
-  that the release compiles. Don't edit these copies by hand, because CI compares them with the
-  release.
+  that the release compiles. Don't edit these copies by hand. CI copies the recorded commit again
+  and fails on any diff. It also fails if the tag no longer names that commit.
 - To take another release, such as `core-v0.14.0`, run `CORE_TAG=<tag> scripts/sync-contract.sh`.
   It replaces both copies and updates `CORE_REF`. A new release can change the contract, so the
-  Store might need changes too. Without `CORE_TAG`, the script copies the recorded commit again. Then
-  `git diff` shows if the copies still match.
+  Store might need changes too. Without `CORE_TAG`, the script checks the tag and copies the
+  recorded commit again. Then `git diff` shows if the copies still match.
+- The crate re-exports the copied contract, such as `StreamStore`, `StreamRuntime`, `attempt`,
+  `ids`, `record` and `proto`. So taking a new Core release can be a breaking change of this crate.
 - The build compiles the protos, so it needs `protoc`.
 - A FIPS build uses `default-features = false` and the `fips` feature. The default feature,
   `tls-aws-lc`, uses AWS-LC as the `rustls` provider, but not in FIPS mode.

@@ -12,6 +12,10 @@
 //! The trait, [`StreamRuntime`] and their errors come from the Stream contract of Temporal's Core
 //! SDK. This crate has a copy of it, so you don't need another crate. Wrap the Store in a
 //! [`StreamRuntime`]. It checks each request before the Store gets it.
+//!
+//! The copied trait and Core's `temporalio_streams::StreamStore` are separate types. So a Rust
+//! bridge can't pass the Store to Core's own `StreamRuntime`. Core and the Store exchange encoded
+//! protos instead.
 
 mod conn;
 // `scripts/sync-contract.sh` copies this from Core, so it must stay byte-identical. It allows the
