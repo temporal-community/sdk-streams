@@ -42,11 +42,17 @@ Counts must be positive. `retention` and `wait.timeout` must be at least 1 ms.
 `response_timeout` must be positive. A Stream keeps its original retention.
 See the [operator guide](crates/streams-redis/docs/redis.md) for access, persistence and storage.
 
+A Workflow that reads a Stream reads the same Records again each time it replays, also after a
+reset. Retention starts at the create, and only an append that writes a batch restarts it. A read
+doesn't. So set `retention` to cover the time from the last append until the History of
+each Workflow that reads the Stream is deleted. Expired Records cannot be recovered for replay.
+
 ## Building
 
-- `temporalio-streams` is unreleased. Run
-  `SDK_RUST_REF=moe/streams-crate-types scripts/patch-sdk-rust.sh` before building.
-  Use `SDK_RUST_PATH` for a local `sdk-rust` checkout.
+- `temporalio-streams` is unreleased. Before building, run
+  `SDK_RUST_REF=902ffaa666070900a9a950090fb21c50d7f24104 scripts/patch-sdk-rust.sh`.
+  That is the commit of sdk-rust `main` that CI uses. Use `SDK_RUST_PATH` for a local `sdk-rust`
+  checkout.
 - A bridge that builds sdk-rust from its `sdk-core` submodule patches `temporalio-common` and
   `temporalio-streams` to those copies in `[patch.crates-io]`, so that each type exists once.
 - A FIPS build uses `default-features = false` and the `fips` feature. The default feature links

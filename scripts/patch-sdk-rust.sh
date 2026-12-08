@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The unreleased Streams crate needs a local `SDK_RUST_PATH` or a Git source.
-# `SDK_RUST_GIT` and `SDK_RUST_REF` select that source.
+# `SDK_RUST_GIT` and `SDK_RUST_REF` select that source. The ref is a branch or a full commit SHA.
 set -euo pipefail
 
 if [ -n "${SDK_RUST_PATH:-}" ]; then
@@ -8,7 +8,13 @@ if [ -n "${SDK_RUST_PATH:-}" ]; then
   streams="path = \"$SDK_RUST_PATH/crates/streams\""
 else
   git=${SDK_RUST_GIT:-https://github.com/temporalio/sdk-rust}
-  common="git = \"$git\", branch = \"${SDK_RUST_REF:-main}\""
+  ref=${SDK_RUST_REF:-main}
+  # Cargo takes a commit SHA as a `rev` and a branch name as a `branch`.
+  if [[ $ref =~ ^[0-9a-f]{40}$ ]]; then
+    common="git = \"$git\", rev = \"$ref\""
+  else
+    common="git = \"$git\", branch = \"$ref\""
+  fi
   streams=$common
 fi
 mkdir -p .cargo

@@ -7,13 +7,13 @@ from datetime import timedelta
 import pytest
 from conftest import Redis, free_port
 from temporalio import activity, workflow
-from temporalio.client import StreamConfig
 from temporalio.nexus.system.stream_service import (
     ProducerKindWorkflow,
     ProducerKindWorkflowActivity,
     StreamRecord,
     StreamRef,
 )
+from temporalio.streams import StreamConfig
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 
@@ -55,7 +55,8 @@ def writer(record: StreamRecord[str]) -> tuple[str, int]:
     kind = record.producer.kind
     if isinstance(kind, ProducerKindWorkflow):
         assert kind.value.attempt
-        return kind.value.run_id, kind.value.attempt.attempt
+        task = kind.value.workflow_task_id
+        return f"{kind.value.run_id} {task}", kind.value.attempt.attempt
     assert isinstance(kind, ProducerKindWorkflowActivity)
     return f"{kind.value.run_id} {kind.value.activity_id}", kind.value.attempt.attempt
 
@@ -92,13 +93,17 @@ async def test_a_workflow_writes_through_core_to_redis(redis: Redis):
                     break
         # Workflow code cannot select its attempt, so Core must attach it.
         run = handle.result_run_id
-        by_workflow, by_activity = (run, 1), (f"{run} append", 1)
+        # Each Workflow Task that writes is a separate Producer. The first task has
+        # the id 0. A later task has the started event id of the last completed task.
+        # The first task started at event 3.
+        by_first_task, by_later_task = (f"{run} 0", 1), (f"{run} 3", 1)
+        by_activity = (f"{run} append", 1)
         assert [(record.body, writer(record)) for record in records] == [
-            ("workflow 1", by_workflow),
+            ("workflow 1", by_first_task),
             ("activity 1", by_activity),
             ("activity 2", by_activity),
-            ("workflow 2", by_workflow),
-            ("workflow 3", by_workflow),
+            ("workflow 2", by_later_task),
+            ("workflow 3", by_later_task),
         ]
         assert read_by_workflow == [record.body for record in records]
 

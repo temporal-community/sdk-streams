@@ -224,14 +224,14 @@ impl RedisStore {
         self.call(py, request, |runtime, request| async move {
             let ReadRecordsRequest {
                 stream_id,
-                from_offset,
+                after_offset,
                 max_records,
                 max_bytes,
                 wait,
             } = request;
             let request = sdk::ReadRecordsRequest {
                 r#ref: stream_ref(stream_id),
-                from_offset,
+                after_offset,
                 max_records,
                 max_bytes,
                 wait,

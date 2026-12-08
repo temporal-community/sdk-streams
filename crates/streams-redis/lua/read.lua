@@ -12,7 +12,7 @@
 --    and nil otherwise
 -- 3. The ms until the Stream expires, by the clock of Redis, and nil for a Stream with no `exp`
 local meta, log = KEYS[1], KEYS[2]
-local from, max_records, max_bytes = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3])
+local after, max_records, max_bytes = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3])
 -- The entries of one `XRANGE`. A page with a byte limit reads at most this many past it.
 local CHUNK = 64
 
@@ -21,18 +21,18 @@ local stream, refused = live(meta, now)
 if refused then
   return refused
 end
-if id_below(stream.newest, from) then
+if id_below(stream.newest, after) then
   return refuse('OFFSET_TOO_HIGH',
-    'The from_offset of the read is past the newest Record of the Stream')
+    'The after_offset of the read is past the newest Record of the Stream')
 end
 local lost = lost_mark(stream, log)
-if lost and id_below(from, lost) then
-  return refuse('EXPIRED', 'The Stream lost the Records after the from_offset of the read')
+if lost and id_below(after, lost) then
+  return refuse('EXPIRED', 'The Stream lost Records after the requested offset')
 end
 
 -- An entry stores less than its encoded Record, so a page that stops here has every Record that
 -- fits the caller's limit. The caller makes the exact cut.
-local page, bytes, at, more = {}, 0, from, true
+local page, bytes, at, more = {}, 0, after, true
 while more and #page < max_records do
   local want = math.min(max_records - #page, CHUNK)
   local chunk = redis.call('XRANGE', log, '(' .. at, '+', 'COUNT', want)

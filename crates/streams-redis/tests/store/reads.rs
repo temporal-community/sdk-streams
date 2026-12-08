@@ -12,8 +12,8 @@ use temporalio_streams::{
 use tokio::time::Instant;
 
 /// Returns a read that waits for up to `seconds`.
-pub(crate) fn waiting(stream_id: &str, from_offset: &[u8], seconds: i64) -> ReadRecordsRequest {
-    let mut request = read(stream_id, from_offset);
+pub(crate) fn waiting(stream_id: &str, after_offset: &[u8], seconds: i64) -> ReadRecordsRequest {
+    let mut request = read(stream_id, after_offset);
     request.wait = Some(Default::default());
     request.wait.as_mut().unwrap().seconds = seconds;
     request
@@ -56,7 +56,6 @@ pub(crate) fn page(offset: &[u8], data: &[u8]) -> ReadRecordsResponse {
             body: record(data).body,
             offset: offset.to_vec(),
         }],
-        last_offset: offset.to_vec(),
     }
 }
 
@@ -77,15 +76,15 @@ async fn a_waiting_read_wakes_on_an_append() {
     assert_eq!(read.await.unwrap(), Ok(page(&first.first_offset, b"a")));
 
     // An append that comes at any moment of a read wakes it, also before the read blocks.
-    let mut from = first.last_offset;
+    let mut after = first.last_offset;
     for round in 0..20 {
-        let read = spawn(waiting("s", &from, 60));
+        let read = spawn(waiting("s", &after, 60));
         if round % 2 == 0 {
             tokio::task::yield_now().await;
         }
         let appended = store.append_no_id(append("s", &[b"b"])).await.unwrap();
         assert_eq!(read.await.unwrap(), Ok(page(&appended.first_offset, b"b")));
-        from = appended.last_offset;
+        after = appended.last_offset;
     }
 
     // With nothing to wake it, a read ends at its deadline with an empty page.
@@ -176,7 +175,7 @@ async fn a_read_with_no_limits_gets_a_page_of_the_default_size() {
         store.append_no_id(append("many", &records)).await.unwrap();
     }
     let first = store.read_records(read("many", &[])).await.unwrap();
-    let rest = store.read_records(read("many", &first.last_offset));
+    let rest = store.read_records(read("many", &first.records.last().unwrap().offset));
     let rest = rest.await.unwrap();
     assert_eq!((first.records.len(), rest.records.len()), (1000, 100));
     for (at, record) in first.records.iter().chain(&rest.records).enumerate() {

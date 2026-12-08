@@ -90,7 +90,7 @@ async fn a_write_waits_for_its_replicas() {
         .iter()
         .map(|record| record.body.clone().unwrap().data);
     assert_eq!(bodies.collect::<Vec<_>>(), [b"a", b"b"]);
-    assert_eq!(all.last_offset, appended.last_offset);
+    assert_eq!(all.records.last().unwrap().offset, appended.last_offset);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -12,8 +12,8 @@ The package needs the SDK's unreleased `StreamStore` API. A published `temporali
 provide it yet. Install Rust and `protoc`, then use the SDK branch below from the repository root.
 
 ```sh
-SDK_RUST_REF=moe/streams-crate-types scripts/patch-sdk-rust.sh
-pip install "temporalio @ git+https://github.com/temporalio/sdk-python@moe/streams-api"
+SDK_RUST_REF=902ffaa666070900a9a950090fb21c50d7f24104 scripts/patch-sdk-rust.sh
+pip install "temporalio @ git+https://github.com/temporalio/sdk-python@moe/streams-workflow-reads"
 pip install ./python
 ```
 
@@ -23,7 +23,8 @@ package, set its `temporalio` lower bound to the first SDK release with Stream s
 ## Use
 
 ```python
-from temporalio.client import Client, StreamConfig
+from temporalio.client import Client
+from temporalio.streams import StreamConfig
 from temporalio_streams_redis import RedisStreamStore
 
 client = await Client.connect(
@@ -58,6 +59,11 @@ namespace its own `key_prefix`. A Stream keeps the `retention` of the Store that
 `crates/streams-redis/docs/redis.md` describes what the Store keeps in Redis, and the access that
 its Redis user needs.
 
+A Workflow that reads a Stream reads the same Records again each time it replays, also after a
+reset. Retention starts at the create, and only an append that writes a batch restarts it. A read
+doesn't. So set `retention` to cover the time from the last append until the History of
+each Workflow that reads the Stream is deleted. Expired Records cannot be recovered for replay.
+
 ## Checks
 
 Every call runs the Stream runtime of Temporal's Rust crates in this package, which checks the
@@ -80,7 +86,7 @@ code, so those calls are checked twice.
 cd python
 uv venv
 uv pip install --group dev \
-  "temporalio @ git+https://github.com/temporalio/sdk-python@moe/streams-api"
+  "temporalio @ git+https://github.com/temporalio/sdk-python@moe/streams-workflow-reads"
 uv run --no-sync maturin develop
 uv run --no-sync pytest
 ```

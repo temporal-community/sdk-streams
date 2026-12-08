@@ -75,14 +75,16 @@ Unsigned byte order matches Record order. The Store never trims or changes entri
 
 ## Producers and resends
 
-Each Workflow run, Activity or client writer is a separate Producer.
+Workflow Task retries share a Producer. Tasks after a completed task use another Producer.
+A Local Activity keeps its Activity id and the seq of its first schedule across retries.
+Each Activity or client writer is a separate Producer.
 The `producer_key` function in `temporalio-streams` encodes its kind and ids.
 The Redis hash field contains that key unchanged.
 
 1. The kind's proto field number, one byte.
 2. Each id in proto field order. Each has a four-byte big-endian length followed by its bytes.
-   Text uses UTF-8. A nonzero Activity scheduled event id uses eight big-endian bytes.
-   Zero scheduled event ids are omitted.
+   Text uses UTF-8. Numeric ids use eight big-endian bytes.
+   Workflow task ids include zero. Zero Activity scheduled event ids are omitted.
 
 The value starts with the newest attempt key, 28 bytes, compared as unsigned bytes.
 Remembered batches follow, newest first. Each uses 40 bytes.
@@ -102,6 +104,7 @@ The writing Store keeps its configured `resend_window`, which defaults to 16 bat
 A forgotten request can write again. This also applies when the Redis cluster client retries a lost response.
 The stored attempt only increases, with fencing enabled or disabled.
 Producer fields remain until Stream expiry. Their count is not bounded.
+Each Workflow Task that writes adds producer state, even within the same run.
 
 A create checks expiry before its request key and conflict policy.
 The original request returns `created = true`. Another request with `USE_EXISTING` returns false.
@@ -130,8 +133,9 @@ One oversized Record is returned alone so the reader can make progress.
 The byte count includes each Record's encoded message envelope.
 Lua limits bytes read from Redis. Rust then applies the exact encoded size limit.
 
-Each Record retains its append Producer. A page's `last_offset` is its last Record's offset,
-or the request's `from_offset` when empty. A malformed offset returns `INVALID_ARGUMENT`.
+Each Record retains its append Producer. Read again after the last Record's offset.
+An empty page leaves the request's `after_offset` unchanged.
+A malformed offset returns `INVALID_ARGUMENT`.
 An offset above `newest` returns `OFFSET_TOO_HIGH`.
 
 A waiting read ends at its deadline or Stream expiry. Expiry returns `EXPIRED`.
