@@ -2,9 +2,9 @@
 
 Experimental.
 
-`temporalio-streams-redis` is the Redis Store of Temporal Streams. `RedisStore` implements the
-`StreamStore` trait of `temporalio-streams`, which is in
-[sdk-rust](https://github.com/temporalio/sdk-rust). It needs Redis 7.0 or later.
+`temporalio-streams-redis` is the Redis Store of Temporal Streams, written in Rust. `RedisStore`
+serves the Store requests of the Stream API of [temporalio/api](https://github.com/temporalio/api).
+It needs Redis 7.0 or later.
 
 The unreleased [Python package](python/README.md) exposes `RedisStreamStore`.
 
@@ -16,12 +16,16 @@ Use a fresh `key_prefix` when replacing the namespace-based Store. See the
 ```rust
 let servers = RedisServers::Standalone("redis://localhost:6379".parse()?);
 let store = RedisStore::new(RedisStoreOptions::new(servers))?;
-let runtime = StreamRuntime::new(Arc::new(store), StoreLimits::default());
+let request = CreateStreamRequest {
+    stream_id: "orders".to_string(),
+    ..Default::default()
+};
+let created = store.create_stream(request, "create-1".to_string()).await?;
 ```
 
-The Store connects at its first call. Call it through a `StreamRuntime`, which checks each request
-before the Store gets it. The runtime takes the limits of a batch, which are settings of the Stream
-config of the SDK that calls the Store. The Store has none.
+The Store connects at its first call. Its methods take the messages of
+`temporalio_streams_redis::proto`, and each checks its request before it uses Redis. The limits of
+a batch are settings of the Stream config of the SDK that calls the Store, so the Store has none.
 
 | Option | Default | Use |
 |---|---|---|
@@ -49,14 +53,12 @@ each Workflow that reads the Stream is deleted. Expired Records cannot be recove
 
 ## Building
 
-- `temporalio-streams` is unreleased. Before building, run
-  `SDK_RUST_REF=core-v0.13.0 scripts/patch-sdk-rust.sh`.
-  That is the Core release that CI uses. Use `SDK_RUST_PATH` for a local `sdk-rust`
-  checkout.
-- A bridge that builds sdk-rust from its `sdk-core` submodule patches `temporalio-common` and
-  `temporalio-streams` to those copies in `[patch.crates-io]`, so that each type exists once.
+- The build generates the Store messages from copies of the protos of temporalio/api in
+  `crates/streams-redis/protos`, so it needs `protoc`. `protos/API_REF` has the commit of the
+  copies. `API_REF=<commit> scripts/update-protos.sh` replaces them with those of another commit,
+  or of a branch, and records it. With no `API_REF`, the script copies the recorded commit again.
 - A FIPS build uses `default-features = false` and the `fips` feature. The default feature,
-  `tls-aws-lc`, uses AWS-LC without its FIPS mode.
+  `tls-aws-lc`, makes AWS-LC the rustls provider, without its FIPS mode.
 
 ## Testing
 

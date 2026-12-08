@@ -12,13 +12,13 @@ The package needs the SDK's unreleased `StreamStore` API. A published `temporali
 provide it yet. Install Rust and `protoc`, then use the SDK branch below from the repository root.
 
 ```sh
-SDK_RUST_REF=core-v0.13.0 scripts/patch-sdk-rust.sh
 pip install "temporalio @ git+https://github.com/temporalio/sdk-python@moe/streams-workflow-reads"
 pip install ./python
 ```
 
-The SDK branch and Store must use compatible `temporalio-streams` types. Before publishing this
-package, set its `temporalio` lower bound to the first SDK release with Stream support.
+The SDK and the Store pass each other the Store messages of the Stream API, so they must use
+compatible versions of its protos. Before publishing this package, set its `temporalio` lower
+bound to the first SDK release with Stream support.
 
 ## Use
 
@@ -66,9 +66,8 @@ each Workflow that reads the Stream is deleted. Expired Records cannot be recove
 
 ## Checks
 
-Every call runs the Stream runtime of Temporal's Rust crates in this package, which checks the
-request and the response. SDK Core runs the same checks for the appends and reads of Workflow
-code, so those calls are checked twice.
+Each call checks its request, as the Stream API requires, before it uses Redis. SDK Core runs the
+same checks for the appends and reads of Workflow code, so those calls are checked twice.
 
 ## Limits
 
