@@ -39,13 +39,13 @@ async fn a_null_endpoint_uses_the_host_of_the_seed_that_answered() {
     let unreachable_seed = format!("redis://127.0.0.2:{}", cluster.seed_port());
     rest.push(std::mem::replace(first, unreachable_seed.parse().unwrap()));
     let store = Arc::new(runtime(options));
-    store.create_no_id(create("s")).await.unwrap();
+    store.create_no_id(&create("s")).await.unwrap();
     let reader = store.clone();
-    let read = tokio::spawn(async move { reader.read_records(waiting("s", &[], 60)).await });
+    let read = tokio::spawn(async move { reader.read_records(&waiting("s", &[], 60)).await });
     let [_, log, _] = keys(PREFIX, "s");
     let primary = cluster.node_of(slot_of(&cluster.nodes[0], &log).await);
     until_blocked(&primary.url(), 1).await;
-    let appended = store.append_no_id(append("s", &[b"x"])).await.unwrap();
+    let appended = store.append_no_id(&append("s", &[b"x"])).await.unwrap();
     assert_eq!(read.await.unwrap(), Ok(page(&appended.first_offset, b"x")));
 }
 
@@ -61,16 +61,16 @@ async fn a_waiting_read_blocks_on_the_node_of_its_stream() {
         for round in 0..20 {
             let text: String = (0..rng.below(12)).map(|_| rng.pick(&characters)).collect();
             let id = format!("{text}{round}");
-            store.create_no_id(create(&id)).await.unwrap();
+            store.create_no_id(&create(&id)).await.unwrap();
             let request = waiting(&id, &[], 60);
             let reader = store.clone();
-            let read = tokio::spawn(async move { reader.read_records(request).await });
+            let read = tokio::spawn(async move { reader.read_records(&request).await });
             // The three keys are in one slot, or the scripts of the Stream would fail. A read
             // that computes another slot never blocks on this node.
             let [_, log, ..] = keys(PREFIX, &id);
             let node = cluster.node_of(slot_of(&cluster.nodes[0], &log).await);
             until_blocked(&node.url(), 1).await;
-            let appended = store.append_no_id(append(&id, &[b"x"])).await.unwrap();
+            let appended = store.append_no_id(&append(&id, &[b"x"])).await.unwrap();
             let got = read.await.unwrap();
             assert_eq!(
                 got,
@@ -86,15 +86,15 @@ async fn a_waiting_read_blocks_on_the_node_of_its_stream() {
 async fn a_cluster_resend_of_one_call_writes_once() {
     let cluster = Cluster::start().await;
     let store = runtime(cluster.options());
-    store.create_no_id(create("s")).await.unwrap();
+    store.create_no_id(&create("s")).await.unwrap();
     // The node has the append script after this call, so the next append runs at its first try.
-    store.append_no_id(append("s", &[b"a"])).await.unwrap();
+    store.append_no_id(&append("s", &[b"a"])).await.unwrap();
     // The cluster connection sends a call again when its connection drops. This batch has an
     // empty request id, so only its request key tells Redis that the second one is the same call.
     cluster.lose_next_reply();
-    let appended = store.append_no_id(append("s", &[b"b"])).await.unwrap();
+    let appended = store.append_no_id(&append("s", &[b"b"])).await.unwrap();
     assert!(cluster.lost_the_reply());
-    let all = store.read_records(read("s", &[])).await.unwrap();
+    let all = store.read_records(&read("s", &[])).await.unwrap();
     let bodies = all
         .records
         .iter()
@@ -182,15 +182,15 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     options.response_timeout = Duration::from_secs(1);
     let store = Arc::new(runtime(options));
     let unavailable = StreamErrorReason::StoreUnavailable;
-    store.create_no_id(create("s")).await.unwrap();
-    store.append_no_id(append("s", &[b"a"])).await.unwrap();
+    store.create_no_id(&create("s")).await.unwrap();
+    store.append_no_id(&append("s", &[b"a"])).await.unwrap();
 
     // A Stream with no Record in the slot of `s`. Its first append makes its log and its
     // Producers, so its keys exist only in part while the slot migrates, on either node.
     let slot = |id: &str| crc16::State::<crc16::XMODEM>::calculate(id.as_bytes()) % 16384;
     let mut ids = (0..).map(|n| format!("fresh-{n}"));
     let fresh = ids.find(|id| slot(id) == slot("s")).unwrap();
-    store.create_no_id(create(&fresh)).await.unwrap();
+    store.create_no_id(&create(&fresh)).await.unwrap();
     let [meta, log, producers] = keys(PREFIX, "s");
     let [fresh_meta, fresh_log, _] = keys(PREFIX, &fresh);
     let migration = Migration::start(&cluster, &meta).await;
@@ -200,35 +200,35 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     let refused_append = async || {
         let before = (keys_on(source).await, keys_on(target).await);
         let error = store
-            .append_no_id(append(&fresh, &[b"x"]))
+            .append_no_id(&append(&fresh, &[b"x"]))
             .await
             .unwrap_err();
         assert_eq!(StreamErrorReason::from(error.reason), unavailable);
         // The outage has the answer of Redis, and not only a timeout of the client.
         assert!(error.message.contains("TRYAGAIN"), "{error}");
-        let empty = store.describe_stream(describe(&fresh)).await.unwrap();
+        let empty = store.describe_stream(&describe(&fresh)).await.unwrap();
         assert!(empty.last_offset.is_empty());
         assert_eq!((keys_on(source).await, keys_on(target).await), before);
         assert!(!before.0.contains(&fresh_log) && !before.1.contains(&fresh_log));
     };
 
     // The source still has every key of the Stream, so it serves it.
-    store.append_no_id(append("s", &[b"b"])).await.unwrap();
+    store.append_no_id(&append("s", &[b"b"])).await.unwrap();
     refused_append().await;
 
     migration
         .move_keys(&[&meta, &log, &producers, &fresh_meta])
         .await;
     // The target has every key, and the source redirects each call to it.
-    let third = store.append_no_id(append("s", &[b"c"])).await.unwrap();
-    let all = store.read_records(read("s", &[])).await.unwrap();
+    let third = store.append_no_id(&append("s", &[b"c"])).await.unwrap();
+    let all = store.read_records(&read("s", &[])).await.unwrap();
     assert_eq!(all.records.len(), 3);
     assert_eq!(all.records.last().unwrap().offset, third.last_offset);
     // A read that waits can't block while the slot migrates, so it polls and still gets a Record.
     let request = waiting("s", &third.last_offset, 60);
     let reader = store.clone();
-    let waiting_read = tokio::spawn(async move { reader.read_records(request).await });
-    let fourth = store.append_no_id(append("s", &[b"d"])).await.unwrap();
+    let waiting_read = tokio::spawn(async move { reader.read_records(&request).await });
+    let fourth = store.append_no_id(&append("s", &[b"d"])).await.unwrap();
     assert_eq!(
         waiting_read.await.unwrap(),
         Ok(page(&fourth.first_offset, b"d"))
@@ -236,10 +236,11 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     refused_append().await;
 
     migration.finish().await;
-    let first = crate::faults::after_outage(|| store.append_no_id(append(&fresh, &[b"x"])))
+    let request = append(&fresh, &[b"x"]);
+    let first = crate::faults::after_outage(|| store.append_no_id(&request))
         .await
         .unwrap();
-    let all = store.read_records(read(&fresh, &[])).await;
+    let all = store.read_records(&read(&fresh, &[])).await;
     assert_eq!(all, Ok(page(&first.first_offset, b"x")));
 }
 
@@ -259,7 +260,7 @@ async fn the_wrong_kind_of_servers_is_an_outage_that_says_its_cause() {
     }
     let one_server = runtime(standalone(node.url()));
     let error = one_server
-        .create_no_id(create(&id.to_string()))
+        .create_no_id(&create(&id.to_string()))
         .await
         .unwrap_err();
     assert_eq!(
@@ -276,6 +277,6 @@ async fn the_wrong_kind_of_servers_is_an_outage_that_says_its_cause() {
         first: redis.url().parse().unwrap(),
         rest: Vec::new(),
     });
-    let created = runtime(options).create_no_id(create("s")).await;
+    let created = runtime(options).create_no_id(&create("s")).await;
     assert_eq!(reason(created), StreamErrorReason::StoreUnavailable);
 }

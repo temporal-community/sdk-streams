@@ -27,8 +27,9 @@ let runtime = StreamRuntime::new(Arc::new(store), StoreLimits::default());
 ```
 
 The Store connects at its first call. Call it through a `StreamRuntime`, which checks each request
-before the Store gets it. The runtime takes the limits of a batch, which are settings of the Stream
-config of the SDK that calls the Store. The Store has none. The crate exports the trait, the
+before the Store gets it. Both borrow the request, so a retry of an append doesn't copy its Records.
+The runtime takes the limits of a batch, which are settings of the Stream config of the SDK that
+calls the Store. The Store has none. The crate exports the trait, the
 runtime, their errors and the protos, so you don't need another crate.
 
 | Option | Default | Use |
@@ -57,18 +58,20 @@ each Workflow that reads the Stream is deleted. Expired Records cannot be recove
 
 ## Building
 
-- The Stream contract and its protos come from a Core release of
-  [sdk-rust](https://github.com/temporalio/sdk-rust). `crates/streams-redis/CORE_REF` has the tag
-  and the commit of that release. `crates/streams-redis/src/contract` is its `temporalio-streams`
-  crate, with paths changed to fit a module. `crates/streams-redis/protos` has the Stream protos
-  that the release compiles. Don't edit these copies by hand. CI copies the recorded commit again
-  and fails on any diff. It also fails if the tag no longer names that commit.
-- To take another release, such as `core-v0.14.0`, run `CORE_TAG=<tag> scripts/sync-contract.sh`.
-  It replaces both copies and updates `CORE_REF`. A new release can change the contract, so the
-  Store might need changes too. Without `CORE_TAG`, the script checks the tag and copies the
-  recorded commit again. Then `git diff` shows if the copies still match.
+- The Stream contract and its protos come from [sdk-rust](https://github.com/temporalio/sdk-rust)
+  at a commit on `main` after Core 0.13.0. In that contract, the Store and `StreamRuntime` take
+  their requests by reference. `crates/streams-redis/CORE_REF` has the commit. For a release, the
+  tag comes first. `crates/streams-redis/src/contract` is the `temporalio-streams` crate, with paths
+  changed to fit a module. `crates/streams-redis/protos` has the Stream protos that it compiles.
+  Don't edit these copies by hand. CI copies the recorded commit again and fails on any diff. With
+  a tag, it also fails if the tag no longer names that commit.
+- To take a release, such as `core-v0.14.0`, run `CORE_TAG=<tag> scripts/sync-contract.sh`. To
+  take a commit, run `CORE_COMMIT=<40-hex sha> scripts/sync-contract.sh`. Either one replaces both
+  copies and updates `CORE_REF`. A new contract can need changes in the Store too. With neither
+  variable, the script copies the recorded commit again. Then `git diff` shows if the copies still
+  match.
 - The crate re-exports the copied contract, such as `StreamStore`, `StreamRuntime`, `attempt`,
-  `ids`, `record` and `proto`. So taking a new Core release can be a breaking change of this crate.
+  `ids`, `record` and `proto`. So a new contract can be a breaking change of this crate.
 - The build compiles the protos, so it needs `protoc`.
 - A FIPS build uses `default-features = false` and the `fips` feature. The default feature,
   `tls-aws-lc`, uses AWS-LC as the `rustls` provider, but not in FIPS mode.

@@ -2,7 +2,7 @@
 //! wrong setup.
 
 use crate::support::{
-    NoRequestId, Proxy, Redis, append, create, describe, free_port, keys, made, read, reason,
+    MADE, NoRequestId, Proxy, Redis, append, create, describe, free_port, keys, read, reason,
     runtime, snapshot, standalone,
 };
 use std::{future::Future, time::Duration};
@@ -41,8 +41,8 @@ async fn a_newer_format_refuses_every_call() {
     let redis = Redis::start(&[]);
     let mut admin = redis.admin().await;
     let store = runtime(standalone(redis.url()));
-    store.create_no_id(create("s")).await.unwrap();
-    store.append_no_id(append("s", &[b"x"])).await.unwrap();
+    store.create_no_id(&create("s")).await.unwrap();
+    store.append_no_id(&append("s", &[b"x"])).await.unwrap();
     let [meta, ..] = keys("temporal-streams", "s");
     let mut newer = redis::cmd("HSET");
     let _: i64 = (newer
@@ -55,11 +55,11 @@ async fn a_newer_format_refuses_every_call() {
     let before = snapshot(&mut admin, "temporal-streams", "s").await;
     // The Stream may hold what this Store can't read, so no call answers from it.
     let refusal = StreamErrorReason::FormatTooNew;
-    assert_eq!(reason(store.create_no_id(create("s")).await), refusal);
-    let appended = store.append_no_id(append("s", &[b"y"])).await;
+    assert_eq!(reason(store.create_no_id(&create("s")).await), refusal);
+    let appended = store.append_no_id(&append("s", &[b"y"])).await;
     assert_eq!(reason(appended), refusal);
-    assert_eq!(reason(store.read_records(read("s", &[])).await), refusal);
-    assert_eq!(reason(store.describe_stream(describe("s")).await), refusal);
+    assert_eq!(reason(store.read_records(&read("s", &[])).await), refusal);
+    assert_eq!(reason(store.describe_stream(&describe("s")).await), refusal);
     assert_eq!(snapshot(&mut admin, "temporal-streams", "s").await, before);
 }
 
@@ -82,8 +82,8 @@ async fn an_append_to_a_stream_with_a_broken_retention_writes_nothing() {
             .query_async(&mut admin)
             .await
             .unwrap();
-        store.create_no_id(create("s")).await.unwrap();
-        store.append_no_id(append("s", &[b"x"])).await.unwrap();
+        store.create_no_id(&create("s")).await.unwrap();
+        store.append_no_id(&append("s", &[b"x"])).await.unwrap();
         let mut change = match broken {
             None => redis::cmd("HDEL"),
             Some(_) => redis::cmd("HSET"),
@@ -91,7 +91,7 @@ async fn an_append_to_a_stream_with_a_broken_retention_writes_nothing() {
         change.arg(&meta).arg("ret").arg(broken);
         let _: i64 = change.query_async(&mut admin).await.unwrap();
         let before = snapshot(&mut admin, "temporal-streams", "s").await;
-        let appended = store.append_no_id(append("s", &[b"y"])).await;
+        let appended = store.append_no_id(&append("s", &[b"y"])).await;
         assert_eq!(
             reason(appended),
             StreamErrorReason::StoreCorrupt,
@@ -132,36 +132,28 @@ async fn a_lost_reply_is_an_outage_and_its_retry_writes_nothing() {
     let store = runtime(standalone(proxy.url()));
     let unavailable = StreamErrorReason::StoreUnavailable;
     // Redis has each script after these calls, so the next call of one runs it at its first try.
-    store.create_no_id(create("warm")).await.unwrap();
-    store.append_no_id(append("warm", &[b"x"])).await.unwrap();
+    store.create_no_id(&create("warm")).await.unwrap();
+    store.append_no_id(&append("warm", &[b"x"])).await.unwrap();
 
-    let (request, request_id) = (create("s"), "create-1".to_string());
+    let (request, request_id) = (create("s"), "create-1");
     proxy.lose_next_reply();
     assert_eq!(
-        reason(
-            store
-                .create_stream(request.clone(), request_id.clone())
-                .await
-        ),
+        reason(store.create_stream(&request, request_id).await),
         unavailable
     );
-    let created = after_outage(|| store.create_stream(request.clone(), request_id.clone())).await;
-    assert_eq!(created, Ok(made(&request)));
+    let created = after_outage(|| store.create_stream(&request, request_id)).await;
+    assert_eq!(created, Ok(MADE));
 
-    let (request, request_id) = (append("s", &[b"a", b"b"]), "append-1".to_string());
+    let (request, request_id) = (append("s", &[b"a", b"b"]), "append-1");
     proxy.lose_next_reply();
     assert_eq!(
-        reason(
-            store
-                .append_records(request.clone(), request_id.clone())
-                .await
-        ),
+        reason(store.append_records(&request, request_id).await),
         unavailable
     );
-    let appended = after_outage(|| store.append_records(request.clone(), request_id.clone()))
+    let appended = after_outage(|| store.append_records(&request, request_id))
         .await
         .unwrap();
-    let page = store.read_records(read("s", &[])).await.unwrap();
+    let page = store.read_records(&read("s", &[])).await.unwrap();
     let offsets: Vec<_> = page.records.iter().map(|record| &record.offset).collect();
     assert_eq!(offsets, [&appended.first_offset, &appended.last_offset]);
 }
@@ -172,10 +164,10 @@ async fn a_store_that_starts_before_redis_connects_later() {
     let port = free_port();
     let store = runtime(standalone(format!("redis://127.0.0.1:{port}")));
     let unavailable = StreamErrorReason::StoreUnavailable;
-    assert_eq!(reason(store.create_no_id(create("s")).await), unavailable);
+    assert_eq!(reason(store.create_no_id(&create("s")).await), unavailable);
     let _redis = Redis::start_on(port, &[]);
-    let created = store.create_no_id(create("s")).await;
-    assert_eq!(created, Ok(made(&create("s"))));
+    let created = store.create_no_id(&create("s")).await;
+    assert_eq!(created, Ok(MADE));
 }
 
 /// Returns the message of an outage, or panics for an error with another reason.
@@ -207,24 +199,24 @@ async fn a_wrong_setup_is_an_outage_that_says_its_cause() {
     password.arg("SET").arg("requirepass").arg("secret");
     let _: () = password.query_async(&mut admin).await.unwrap();
     let no_password = runtime(standalone(redis.url()));
-    let message = outage(no_password.create_no_id(create("s")).await.unwrap_err());
+    let message = outage(no_password.create_no_id(&create("s")).await.unwrap_err());
     assert!(
         message.to_lowercase().contains("authentication"),
         "{message}"
     );
 
     let wrong_password = runtime(standalone(url(":wrong")));
-    let message = outage(wrong_password.create_no_id(create("s")).await.unwrap_err());
+    let message = outage(wrong_password.create_no_id(&create("s")).await.unwrap_err());
     assert!(
         message.to_lowercase().contains("authentication"),
         "{message}"
     );
 
     let no_xadd = runtime(standalone(url("no-xadd:pw")));
-    no_xadd.create_no_id(create("s")).await.unwrap();
+    no_xadd.create_no_id(&create("s")).await.unwrap();
     let message = outage(
         no_xadd
-            .append_no_id(append("s", &[b"x"]))
+            .append_no_id(&append("s", &[b"x"]))
             .await
             .unwrap_err(),
     );
@@ -247,7 +239,7 @@ async fn a_wrong_setup_is_an_outage_that_says_its_cause() {
         }
     });
     let not_redis = runtime(standalone(not_redis));
-    let message = outage(not_redis.create_no_id(create("s")).await.unwrap_err());
+    let message = outage(not_redis.create_no_id(&create("s")).await.unwrap_err());
     assert!(message.contains("another service"), "{message}");
 }
 
@@ -270,15 +262,15 @@ async fn rejected_writes_leave_the_stream_and_its_expiries_intact() {
         .await
         .unwrap();
     let before = snapshot(&mut admin, "temporal-streams", "s").await;
-    outage(store.create_no_id(create("s")).await.unwrap_err());
+    outage(store.create_no_id(&create("s")).await.unwrap_err());
     assert_eq!(snapshot(&mut admin, "temporal-streams", "s").await, before);
     writer(&["+pexpireat"])
         .query_async::<()>(&mut admin)
         .await
         .unwrap();
-    store.create_no_id(create("s")).await.unwrap();
+    store.create_no_id(&create("s")).await.unwrap();
     store
-        .append_no_id(append("s", &[b"initial"]))
+        .append_no_id(&append("s", &[b"initial"]))
         .await
         .unwrap();
 
@@ -295,23 +287,15 @@ async fn rejected_writes_leave_the_stream_and_its_expiries_intact() {
             .query_async::<()>(&mut admin)
             .await
             .unwrap();
-        outage(
-            store
-                .append_records(request.clone(), id.clone())
-                .await
-                .unwrap_err(),
-        );
+        outage(store.append_records(&request, &id).await.unwrap_err());
         assert_eq!(snapshot(&mut admin, "temporal-streams", "s").await, before);
         writer(&["clearselectors", grant])
             .query_async::<()>(&mut admin)
             .await
             .unwrap();
-        let appended = store
-            .append_records(request.clone(), id.clone())
-            .await
-            .unwrap();
+        let appended = store.append_records(&request, &id).await.unwrap();
         let written = snapshot(&mut admin, "temporal-streams", "s").await;
-        assert_eq!(store.append_records(request, id).await.unwrap(), appended);
+        assert_eq!(store.append_records(&request, &id).await.unwrap(), appended);
         assert_eq!(snapshot(&mut admin, "temporal-streams", "s").await, written);
         let [meta, log, producers] = keys("temporal-streams", "s");
         let (exp, log_exp, producer_exp, count): (i64, i64, i64, usize) = redis::pipe()

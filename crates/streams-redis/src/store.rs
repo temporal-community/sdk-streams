@@ -10,8 +10,8 @@ use crate::{
     producer::{producer_keys, request_key},
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
-        DescribeStreamRequest, DescribeStreamResponse, ReadRecordsRequest, ReadRecordsResponse,
-        StreamIdConflictPolicy, StreamRecord,
+        DescribeStreamRequest, DescribeStreamResponse, Producer, ReadRecordsRequest,
+        ReadRecordsResponse, StreamIdConflictPolicy, StreamRecord,
     },
     scripts::{
         self, AppendArgs, Appended, CreateArgs, Created, Existing, NoArgs, Page, ReadArgs,
@@ -25,6 +25,9 @@ use std::time::Duration;
 use tokio::{sync::OnceCell, time::Instant};
 
 const PAGE_RECORDS: usize = 1000;
+
+// `producer_keys` refuses it, as it refuses any Producer with no kind.
+static NO_PRODUCER: Producer = Producer { kind: None };
 
 // Match the SDK default batch size. One larger Record can exceed this page target.
 const PAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -87,8 +90,8 @@ impl RedisStore {
 
     async fn create(
         &self,
-        request: CreateStreamRequest,
-        request_id: String,
+        request: &CreateStreamRequest,
+        request_id: &str,
     ) -> Result<CreateStreamResponse, CreateError> {
         let existing = match StreamIdConflictPolicy::try_from(request.id_conflict_policy) {
             Ok(StreamIdConflictPolicy::UseExisting) => Existing::Use,
@@ -101,7 +104,7 @@ impl RedisStore {
             }
         };
         let args = CreateArgs {
-            request: request_key(b"", &request_id),
+            request: request_key(b"", request_id),
             retention: self.settings.retention,
             existing,
             then: self.settings.wait.into(),
@@ -116,13 +119,13 @@ impl RedisStore {
 
     async fn append(
         &self,
-        request: AppendRecordsRequest,
-        request_id: String,
+        request: &AppendRecordsRequest,
+        request_id: &str,
     ) -> Result<AppendRecordsResponse, AppendError> {
-        let producer = request.producer.unwrap_or_default();
-        let (field, attempt) = producer_keys(&producer)?;
-        let bodies = request.records.into_iter().map(|record| {
-            let body = record.body.ok_or_else(|| {
+        let producer = request.producer.as_ref().unwrap_or(&NO_PRODUCER);
+        let (field, attempt) = producer_keys(producer)?;
+        let bodies = request.records.iter().map(|record| {
+            let body = record.body.as_ref().ok_or_else(|| {
                 RedisStoreError::Invalid("A Record of the append has no body".to_string())
             })?;
             Ok::<_, RedisStoreError>(body.encode_to_vec())
@@ -130,11 +133,11 @@ impl RedisStore {
         let args = AppendArgs {
             field: &field,
             attempt,
-            request: request_key(&attempt, &request_id),
+            request: request_key(&attempt, request_id),
             fence: self.settings.fence,
             window: self.settings.resend_window,
             then: self.settings.wait.into(),
-            producer: &producer,
+            producer,
             bodies: bodies.collect::<Result<_, _>>()?,
         };
         let keys = self.keys(&request.stream_id)?;
@@ -147,7 +150,7 @@ impl RedisStore {
         })
     }
 
-    async fn read(&self, request: ReadRecordsRequest) -> Result<ReadRecordsResponse, ReadError> {
+    async fn read(&self, request: &ReadRecordsRequest) -> Result<ReadRecordsResponse, ReadError> {
         // The form of an offset is the Store's own, so the runtime can't check it.
         let after = EntryId::try_from(&request.after_offset[..]).map_err(|error| {
             RedisStoreError::Invalid(format!("The after_offset of the read is wrong: {error}"))
@@ -196,7 +199,7 @@ impl RedisStore {
 
     async fn describe(
         &self,
-        request: DescribeStreamRequest,
+        request: &DescribeStreamRequest,
     ) -> Result<DescribeStreamResponse, DescribeError> {
         let keys = self.keys(&request.stream_id)?;
         let call = ScriptCall::read(&scripts::DESCRIBE, &[keys.meta()], NoArgs);
@@ -229,33 +232,33 @@ fn page(page: Page, max_bytes: usize) -> ReadRecordsResponse {
 }
 
 impl StreamStore for RedisStore {
-    fn create_stream(
-        &self,
-        request: CreateStreamRequest,
-        request_id: String,
-    ) -> BoxFuture<'_, Result<CreateStreamResponse, CreateError>> {
+    fn create_stream<'a>(
+        &'a self,
+        request: &'a CreateStreamRequest,
+        request_id: &'a str,
+    ) -> BoxFuture<'a, Result<CreateStreamResponse, CreateError>> {
         Box::pin(self.create(request, request_id))
     }
 
-    fn append_records(
-        &self,
-        request: AppendRecordsRequest,
-        request_id: String,
-    ) -> BoxFuture<'_, Result<AppendRecordsResponse, AppendError>> {
+    fn append_records<'a>(
+        &'a self,
+        request: &'a AppendRecordsRequest,
+        request_id: &'a str,
+    ) -> BoxFuture<'a, Result<AppendRecordsResponse, AppendError>> {
         Box::pin(self.append(request, request_id))
     }
 
-    fn read_records(
-        &self,
-        request: ReadRecordsRequest,
-    ) -> BoxFuture<'_, Result<ReadRecordsResponse, ReadError>> {
+    fn read_records<'a>(
+        &'a self,
+        request: &'a ReadRecordsRequest,
+    ) -> BoxFuture<'a, Result<ReadRecordsResponse, ReadError>> {
         Box::pin(self.read(request))
     }
 
-    fn describe_stream(
-        &self,
-        request: DescribeStreamRequest,
-    ) -> BoxFuture<'_, Result<DescribeStreamResponse, DescribeError>> {
+    fn describe_stream<'a>(
+        &'a self,
+        request: &'a DescribeStreamRequest,
+    ) -> BoxFuture<'a, Result<DescribeStreamResponse, DescribeError>> {
         Box::pin(self.describe(request))
     }
 }

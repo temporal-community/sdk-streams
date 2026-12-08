@@ -523,7 +523,7 @@ mod tests {
             peer
         };
         let (result, _peer) = timeout(Duration::from_millis(500), async {
-            tokio::join!(store.create_stream(request, String::new()), handshake)
+            tokio::join!(store.create_stream(&request, ""), handshake)
         })
         .await
         .expect("the first create must use the configured timeout");

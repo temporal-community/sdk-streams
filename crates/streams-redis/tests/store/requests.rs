@@ -1,14 +1,12 @@
 //! The runtime checks a request before the Store calls Redis.
 
-use crate::support::{self, free_port, record, standalone, stream_ref};
+use crate::support::{self, free_port, record, standalone};
 use std::{fmt::Display, sync::Arc};
 use temporalio_streams_redis::{
     RedisStore, StreamError, StreamRuntime,
     proto::{
+        AppendRecordsRequest, CreateStreamRequest, DescribeStreamRequest, ReadRecordsRequest,
         StreamErrorReason,
-        sdk::{
-            AppendRecordsRequest, CreateStreamRequest, DescribeStreamRequest, ReadRecordsRequest,
-        },
     },
     record::StoreLimits,
 };
@@ -38,37 +36,34 @@ async fn a_bad_request_fails_before_the_store_calls_redis() {
     let create = async |change: fn(&mut CreateStreamRequest)| {
         let mut request = support::create("s");
         change(&mut request);
-        message(runtime.create_stream(request, "r".to_string()).await)
+        message(runtime.create_stream(&request, "r").await)
     };
     let append = async |change: fn(&mut AppendRecordsRequest)| {
         let mut request = support::append("s", &[b"a", b"b"]);
         change(&mut request);
-        message(runtime.append_records(request, "r".to_string()).await)
+        message(runtime.append_records(&request, "r").await)
     };
     let read = async |change: fn(&mut ReadRecordsRequest)| {
         let mut request = support::read("s", &[]);
         change(&mut request);
-        message(runtime.read_records(request).await)
+        message(runtime.read_records(&request).await)
     };
     let describe = async |change: fn(&mut DescribeStreamRequest)| {
         let mut request = support::describe("s");
         change(&mut request);
-        message(runtime.describe_stream(request).await)
+        message(runtime.describe_stream(&request).await)
     };
     let invalid = |message: &str| format!("stream_invalid_argument: {message}");
     let no_id = || invalid("The Stream id is empty");
     let long_id = || invalid("The Stream id has 4097 bytes, more than 4096");
     let cases = [
-        (create(|r| r.new_stream_ref = stream_ref("")).await, no_id()),
-        (
-            create(|r| r.new_stream_ref = stream_ref(&"s".repeat(4097))).await,
-            long_id(),
-        ),
+        (create(|r| r.stream_id = String::new()).await, no_id()),
+        (create(|r| r.stream_id = "s".repeat(4097)).await, long_id()),
         (
             create(|r| r.id_conflict_policy = 99).await,
             invalid("The conflict policy 99 is unknown"),
         ),
-        (append(|r| r.stream_ref = stream_ref("")).await, no_id()),
+        (append(|r| r.stream_id = String::new()).await, no_id()),
         (
             append(|r| r.producer = None).await,
             invalid("The request has no Producer"),
@@ -85,7 +80,7 @@ async fn a_bad_request_fails_before_the_store_calls_redis() {
             append(|r| r.records[1].body = None).await,
             invalid("Record 1 of the batch has no body"),
         ),
-        (read(|r| r.stream_ref = stream_ref("")).await, no_id()),
+        (read(|r| r.stream_id = String::new()).await, no_id()),
         (
             read(|r| r.after_offset = vec![0; 1025]).await,
             invalid("The after_offset of the read has 1025 bytes, more than 1024"),
@@ -123,11 +118,11 @@ async fn a_bad_request_fails_before_the_store_calls_redis() {
             read(|r| r.wait = seconds(315_576_000_001)).await,
             invalid("wait exceeds the protobuf Duration range"),
         ),
-        (describe(|r| r.stream_ref = stream_ref("")).await, no_id()),
+        (describe(|r| r.stream_id = String::new()).await, no_id()),
         // When a request fails more than one check, the first one gives the error.
         (
             append(|r| {
-                r.stream_ref = stream_ref("");
+                r.stream_id = String::new();
                 r.producer = None;
             })
             .await,
@@ -164,8 +159,8 @@ async fn a_bad_request_fails_before_the_store_calls_redis() {
     };
     let mut longest_batch = support::append("s", &[]);
     longest_batch.records = vec![record(b""); 1001];
-    let read = runtime.read_records(longest_wait).await.unwrap_err();
-    let appended = runtime.append_records(longest_batch, String::new()).await;
+    let read = runtime.read_records(&longest_wait).await.unwrap_err();
+    let appended = runtime.append_records(&longest_batch, "").await;
     let appended = appended.unwrap_err();
     for (reason, error) in [
         (StreamErrorReason::from(read.reason), read.to_string()),
