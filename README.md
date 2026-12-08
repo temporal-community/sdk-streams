@@ -53,10 +53,16 @@ each Workflow that reads the Stream is deleted. Expired Records cannot be recove
 
 ## Building
 
-- The build generates the Store messages from copies of the protos of temporalio/api in
-  `crates/streams-redis/protos`, so it needs `protoc`. `protos/API_REF` has the commit of the
-  copies. `API_REF=<commit> scripts/update-protos.sh` replaces them with those of another commit,
-  or of a branch, and records it. With no `API_REF`, the script copies the recorded commit again.
+- The Stream contract and its protos are copies from a Core release of
+  [sdk-rust](https://github.com/temporalio/sdk-rust), which `crates/streams-redis/CORE_REF` names
+  by its tag and commit. `crates/streams-redis/src/contract` has the source of its
+  `temporalio-streams` crate, with paths rewritten for a module, and `crates/streams-redis/protos`
+  has the Stream protos that the release compiles. Don't edit either by hand.
+- `CORE_TAG=<tag> scripts/sync-contract.sh` replaces both copies with those of another release,
+  such as `core-v0.14.0`, and records it. With no `CORE_TAG`, the script copies the recorded commit
+  again, so that `git diff` shows whether the copies still match it. A release can change the
+  contract, so the Store may need changes too.
+- The build generates the messages from the protos, so it needs `protoc`.
 - A FIPS build uses `default-features = false` and the `fips` feature. The default feature,
   `tls-aws-lc`, makes AWS-LC the rustls provider, without its FIPS mode.
 
