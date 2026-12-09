@@ -29,8 +29,8 @@ let runtime = StreamRuntime::new(Arc::new(store), StoreLimits::default());
 The Store connects at its first call. Call it through a `StreamRuntime`, which checks each request
 before the Store gets it. Both borrow the request, so a retry of an append doesn't copy its Records.
 The runtime takes the limits of a batch, which are settings of the Stream config of the SDK that
-calls the Store. The Store has none. The crate exports the trait, the
-runtime, their errors and the protos, so you don't need another crate.
+calls the Store. The Store has none. The crate exports the trait, the runtime, their errors and the
+protos, so you don't need another crate.
 
 | Option | Default | Use |
 |---|---|---|
