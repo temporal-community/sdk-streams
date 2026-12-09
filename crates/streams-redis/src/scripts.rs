@@ -183,8 +183,8 @@ impl ToRedisArgs for AppendArgs<'_> {
             .write_redis_args(out);
         self.then.write_redis_args(out);
         out.write_arg(&self.producer.encode_to_vec());
-        // A body goes into the command with no buffer of its own. The command's buffer is a `Vec`,
-        // which grows, so the encode can't run out of room.
+        // A body goes into the command with no buffer of its own. Each buffer gets the exact
+        // encoded length of its body, so the encode can't run out of room.
         out.reserve_space_for_args(self.bodies.iter().map(|body| body.encoded_len()));
         for body in &self.bodies {
             let _ = body.encode(&mut out.bufmut_for_next_arg(body.encoded_len()));
