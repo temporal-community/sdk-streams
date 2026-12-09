@@ -32,11 +32,12 @@ from temporalio.api.streamservice.v1 import (
     ReadRecordsRequest,
     ReadRecordsResponse,
 )
-from temporalio.exceptions import StreamError
+from temporalio.streams import StreamError, StreamStoreCallContext
 
 from temporalio_streams_redis import RedisStreamStore
 
 CLIENT = Producer(client=ClientProducer(namespace="default", id="client:test"))
+CONTEXT = StreamStoreCallContext()
 
 
 def new_store(redis: Redis, **options: Any) -> RedisStreamStore:
@@ -65,26 +66,33 @@ def body(data: bytes) -> AppendRecord:
 async def test_the_four_calls_cross_the_boundary(redis: Redis):
     store = new_store(redis)
     created = await store.create_stream(
-        CreateStreamRequest(stream_id="s"), request_id="create-1"
+        CreateStreamRequest(stream_id="s"), request_id="create-1", context=CONTEXT
     )
     assert created == CreateStreamResponse(created=True)
     batch = AppendRecordsRequest(
         stream_id="s", producer=activity(1), records=[body(b"a"), body(b"b")]
     )
-    appended = await store.append_records(batch, request_id="append-1")
+    appended = await store.append_records(batch, request_id="append-1", context=CONTEXT)
     assert appended.first_offset < appended.last_offset
     # A resend has the answer of the first write, which shows that the request id crossed.
-    assert await store.append_records(batch, request_id="append-1") == appended
+    assert (
+        await store.append_records(batch, request_id="append-1", context=CONTEXT)
+        == appended
+    )
 
-    page = await store.read_records(ReadRecordsRequest(stream_id="s", max_records=1))
+    page = await store.read_records(
+        ReadRecordsRequest(stream_id="s", max_records=1), context=CONTEXT
+    )
     first = StreamRecord(
         producer=activity(1), body=body(b"a").body, offset=appended.first_offset
     )
     assert page == ReadRecordsResponse(records=[first])
-    described = await store.describe_stream(DescribeStreamRequest(stream_id="s"))
+    described = await store.describe_stream(
+        DescribeStreamRequest(stream_id="s"), context=CONTEXT
+    )
     assert described == DescribeStreamResponse(last_offset=appended.last_offset)
     rest = await store.read_records(
-        ReadRecordsRequest(stream_id="s", after_offset=first.offset)
+        ReadRecordsRequest(stream_id="s", after_offset=first.offset), context=CONTEXT
     )
     second = StreamRecord(
         producer=activity(1), body=body(b"b").body, offset=appended.last_offset
@@ -107,50 +115,50 @@ async def test_a_refusal_keeps_its_reason(redis: Redis):
         return raised.value.reason
 
     assert (
-        await refused(store.append_records(append, request_id=""))
+        await refused(store.append_records(append, request_id="", context=CONTEXT))
         == reasons.STREAM_ERROR_REASON_NOT_FOUND
     )
-    await store.create_stream(create, request_id="")
+    await store.create_stream(create, request_id="", context=CONTEXT)
     assert (
-        await refused(store.create_stream(create, request_id=""))
+        await refused(store.create_stream(create, request_id="", context=CONTEXT))
         == reasons.STREAM_ERROR_REASON_ALREADY_EXISTS
     )
-    await store.append_records(append, request_id="")
+    await store.append_records(append, request_id="", context=CONTEXT)
     earlier = AppendRecordsRequest(
         stream_id="s", producer=activity(1), records=[body(b"b")]
     )
     assert (
-        await refused(store.append_records(earlier, request_id=""))
+        await refused(store.append_records(earlier, request_id="", context=CONTEXT))
         == reasons.STREAM_ERROR_REASON_FENCED
     )
     # The limits of a batch are those of the SDK's Stream config, so the Store has none.
     many = AppendRecordsRequest(
         stream_id="s", producer=CLIENT, records=[body(b"c")] * 1001
     )
-    await store.append_records(many, request_id="")
+    await store.append_records(many, request_id="", context=CONTEXT)
     high = ReadRecordsRequest(stream_id="s", after_offset=b"\xff" * 16)
     assert (
-        await refused(store.read_records(high))
+        await refused(store.read_records(high, context=CONTEXT))
         == reasons.STREAM_ERROR_REASON_OFFSET_TOO_HIGH
     )
     short = ReadRecordsRequest(stream_id="s", after_offset=b"12345")
     assert (
-        await refused(store.read_records(short))
+        await refused(store.read_records(short, context=CONTEXT))
         == reasons.STREAM_ERROR_REASON_INVALID_ARGUMENT
     )
     # The Retention of 1 ms has passed since the create.
     expires = new_store(redis, retention=timedelta(milliseconds=1))
-    await expires.create_stream(create, request_id="")
+    await expires.create_stream(create, request_id="", context=CONTEXT)
     await asyncio.sleep(0.01)
     assert (
-        await refused(expires.append_records(append, request_id=""))
+        await refused(expires.append_records(append, request_id="", context=CONTEXT))
         == reasons.STREAM_ERROR_REASON_EXPIRED
     )
     # A Store that doesn't fence takes the earlier attempt, as the default is.
     plain = new_store(redis)
-    await plain.create_stream(create, request_id="")
-    await plain.append_records(append, request_id="")
-    await plain.append_records(earlier, request_id="")
+    await plain.create_stream(create, request_id="", context=CONTEXT)
+    await plain.append_records(append, request_id="", context=CONTEXT)
+    await plain.append_records(earlier, request_id="", context=CONTEXT)
 
 
 def blocked_reads(redis: Redis) -> int:
@@ -160,10 +168,12 @@ def blocked_reads(redis: Redis) -> int:
 
 async def test_a_cancelled_read_frees_its_connection(redis: Redis):
     store = new_store(redis)
-    await store.create_stream(CreateStreamRequest(stream_id="s"), request_id="")
+    await store.create_stream(
+        CreateStreamRequest(stream_id="s"), request_id="", context=CONTEXT
+    )
     waits = ReadRecordsRequest(stream_id="s", wait=Duration(seconds=60))
     before = blocked_reads(redis)
-    read = asyncio.create_task(store.read_records(waits))
+    read = asyncio.create_task(store.read_records(waits, context=CONTEXT))
     try:
         async with asyncio.timeout(20):
             while blocked_reads(redis) == before:
@@ -191,12 +201,12 @@ async def test_a_store_in_a_forked_child_raises(redis: Redis):
     describe = DescribeStreamRequest(stream_id="s")
     # The first call starts the threads of the Store in this process.
     with pytest.raises(StreamError):
-        await store.describe_stream(describe)
+        await store.describe_stream(describe, context=CONTEXT)
     pid = os.fork()
     if pid == 0:
         code = 1
         try:
-            store.describe_stream(describe).send(None)
+            store.describe_stream(describe, context=CONTEXT).send(None)
         except RuntimeError as err:
             code = 0 if "child of a fork" in str(err) else 2
         finally:
@@ -208,7 +218,9 @@ async def test_a_store_in_a_forked_child_raises(redis: Redis):
 async def test_a_store_with_no_server_fails_as_an_outage():
     store = RedisStreamStore(f"redis://127.0.0.1:{free_port()}")
     with pytest.raises(StreamError) as raised:
-        await store.create_stream(CreateStreamRequest(stream_id="s"), request_id="")
+        await store.create_stream(
+            CreateStreamRequest(stream_id="s"), request_id="", context=CONTEXT
+        )
     assert (
         raised.value.reason == StreamErrorReason.STREAM_ERROR_REASON_STORE_UNAVAILABLE
     )
@@ -244,7 +256,7 @@ async def test_a_tls_server_is_reached(tmp_path: Path, monkeypatch: pytest.Monke
         # A wheel with no TLS provider fails here, at the first TLS connection of the process.
         store = RedisStreamStore(f"rediss://127.0.0.1:{port}")
         created = await store.create_stream(
-            CreateStreamRequest(stream_id="s"), request_id=""
+            CreateStreamRequest(stream_id="s"), request_id="", context=CONTEXT
         )
         assert created == CreateStreamResponse(created=True)
     finally:
@@ -280,6 +292,8 @@ def test_the_urls_fit_the_kind_of_servers():
 async def test_a_large_connection_limit_does_not_panic(redis: Redis):
     store = new_store(redis, max_blocking_connections=sys.maxsize)
     response = await store.create_stream(
-        CreateStreamRequest(stream_id="large-limit"), request_id="create"
+        CreateStreamRequest(stream_id="large-limit"),
+        request_id="create",
+        context=CONTEXT,
     )
     assert response.created

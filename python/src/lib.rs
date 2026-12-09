@@ -67,7 +67,7 @@ fn stream_error<R: Into<StreamErrorReason>>(error: StreamError<R>) -> PyErr {
     let reason: StreamErrorReason = error.reason.into();
     Python::attach(|py| {
         let raised = || -> PyResult<PyErr> {
-            let class = py.import("temporalio.exceptions")?.getattr("StreamError")?;
+            let class = py.import("temporalio.streams")?.getattr("StreamError")?;
             let kwargs = PyDict::new(py);
             kwargs.set_item("reason", i32::from(reason))?;
             Ok(PyErr::from_value(
