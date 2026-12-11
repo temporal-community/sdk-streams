@@ -19,7 +19,6 @@ use crate::{
     },
 };
 use futures_util::future::BoxFuture;
-use prost::Message;
 use redis::FromRedisValue;
 use std::time::Duration;
 use tokio::{sync::OnceCell, time::Instant};
@@ -125,10 +124,9 @@ impl RedisStore {
         let producer = request.producer.as_ref().unwrap_or(&NO_PRODUCER);
         let (field, attempt) = producer_keys(producer)?;
         let bodies = request.records.iter().map(|record| {
-            let body = record.body.as_ref().ok_or_else(|| {
+            record.body.as_ref().ok_or_else(|| {
                 RedisStoreError::Invalid("A Record of the append has no body".to_string())
-            })?;
-            Ok::<_, RedisStoreError>(body.encode_to_vec())
+            })
         });
         let args = AppendArgs {
             field: &field,
