@@ -24,13 +24,15 @@ class RedisStreamStore(temporalio.streams.StreamStore):
     The Store connects at its first call. Shared Rust validation gives client,
     Activity and Workflow calls the same request and response checks.
 
-    A failed call raises :py:class:`temporalio.exceptions.StreamError`. A failure
+    A failed call raises :py:class:`temporalio.streams.StreamError`. A failure
     of Redis or of the Store's setup, such as a wrong password, has the reason
     ``STREAM_ERROR_REASON_STORE_UNAVAILABLE``.
 
     A Redis key has no Temporal namespace, so a Stream id is unique in one Redis
     and key prefix. Give each namespace its own ``key_prefix`` to keep their
     Streams apart.
+
+    Redis gets no ``rpc_metadata``, so the Store ignores the call context.
 
     The Store can't be used in a child process of a fork.
 
@@ -114,7 +116,11 @@ class RedisStreamStore(temporalio.streams.StreamStore):
         return self._name
 
     async def create_stream(
-        self, request: CreateStreamRequest, *, request_id: str
+        self,
+        request: CreateStreamRequest,
+        *,
+        request_id: str,
+        context: temporalio.streams.StreamStoreCallContext,
     ) -> CreateStreamResponse:
         """See base class."""
         response = await self._store.create_stream(
@@ -123,7 +129,11 @@ class RedisStreamStore(temporalio.streams.StreamStore):
         return CreateStreamResponse.FromString(response)
 
     async def append_records(
-        self, request: AppendRecordsRequest, *, request_id: str
+        self,
+        request: AppendRecordsRequest,
+        *,
+        request_id: str,
+        context: temporalio.streams.StreamStoreCallContext,
     ) -> AppendRecordsResponse:
         """See base class."""
         response = await self._store.append_records(
@@ -131,13 +141,21 @@ class RedisStreamStore(temporalio.streams.StreamStore):
         )
         return AppendRecordsResponse.FromString(response)
 
-    async def read_records(self, request: ReadRecordsRequest) -> ReadRecordsResponse:
+    async def read_records(
+        self,
+        request: ReadRecordsRequest,
+        *,
+        context: temporalio.streams.StreamStoreCallContext,
+    ) -> ReadRecordsResponse:
         """See base class."""
         response = await self._store.read_records(request.SerializeToString())
         return ReadRecordsResponse.FromString(response)
 
     async def describe_stream(
-        self, request: DescribeStreamRequest
+        self,
+        request: DescribeStreamRequest,
+        *,
+        context: temporalio.streams.StreamStoreCallContext,
     ) -> DescribeStreamResponse:
         """See base class."""
         response = await self._store.describe_stream(request.SerializeToString())

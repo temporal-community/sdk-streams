@@ -33,11 +33,12 @@ from temporalio.api.streamservice.v1 import (
     ReadRecordsRequest,
     ReadRecordsResponse,
 )
-from temporalio.exceptions import StreamError
-from temporalio.streams import StreamStore
+from temporalio.streams import StreamError, StreamStore, StreamStoreCallContext
 from temporalio.testing import MemoryStreamStore
 
 from temporalio_streams_redis import RedisStreamStore
+
+CONTEXT = StreamStoreCallContext()
 
 # The batches that a Store remembers for a Producer. It's small, so a seed passes its edge.
 WINDOW = 3
@@ -73,25 +74,30 @@ class Side:
         """Send a call, and return its answer in a form that both Stores share."""
         try:
             if isinstance(call, CreateStreamRequest):
-                return await self.store.create_stream(call, request_id=request_id)
+                return await self.store.create_stream(
+                    call, request_id=request_id, context=CONTEXT
+                )
             if isinstance(call, DescribeStreamRequest):
-                described = await self.store.describe_stream(call)
+                described = await self.store.describe_stream(call, context=CONTEXT)
                 return self._described(call.stream_id, described)
             if isinstance(call, AppendRecordsRequest):
-                appended = await self.store.append_records(call, request_id=request_id)
+                appended = await self.store.append_records(
+                    call, request_id=request_id, context=CONTEXT
+                )
                 await self._learn(call.stream_id)
                 return self._appended(call.stream_id, appended)
             assert isinstance(call, ReadRecordsRequest)
             read = ReadRecordsRequest()
             read.CopyFrom(call)
             read.after_offset = self.offset(call.stream_id, after_rank)
-            return self._page(call.stream_id, await self.store.read_records(read))
+            page = await self.store.read_records(read, context=CONTEXT)
+            return self._page(call.stream_id, page)
         except StreamError as err:
             return err.reason
 
     async def _learn(self, stream_id: str) -> None:
         read = ReadRecordsRequest(stream_id=stream_id)
-        page = await self.store.read_records(read)
+        page = await self.store.read_records(read, context=CONTEXT)
         self.offsets[stream_id] = [record.offset for record in page.records]
 
     def _appended(self, stream_id: str, appended: AppendRecordsResponse) -> Any:

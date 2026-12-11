@@ -1,11 +1,11 @@
-//! Scripts compare opaque keys so that Producer encoding stays in the shared Streams crate.
+//! Scripts compare opaque keys so that Producer encoding stays in the Stream contract.
 
-use crate::error::{RedisStoreError, RedisStoreResult};
-use sha2::{Digest, Sha256};
-use temporalio_streams::{
+use crate::{
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
+    error::{RedisStoreError, RedisStoreResult},
     proto::Producer,
 };
+use sha2::{Digest, Sha256};
 
 const REQUEST_KEY_LEN: usize = 16;
 

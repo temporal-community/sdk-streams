@@ -20,17 +20,14 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use temporalio_streams::{
-    CreateError, StreamError, StreamRuntime,
-    proto::{
-        AppendRecordsRequest, CreateStreamRequest, CreateStreamResponse, DescribeStreamRequest,
-        ReadRecordsRequest, StreamErrorReason, sdk,
-    },
-    record::StoreLimits,
-};
 use temporalio_streams_redis::{
     ClusterNodeUrl, KeyPrefix, RedisServers, RedisStoreError, RedisStoreOptions, RedisUrl,
-    WaitForReplicas,
+    StreamError, StreamRuntime, WaitForReplicas,
+    proto::{
+        AppendRecordsRequest, CreateStreamRequest, DescribeStreamRequest, ReadRecordsRequest,
+        StreamErrorReason,
+    },
+    record::StoreLimits,
 };
 use tokio::runtime::{Builder, Runtime};
 
@@ -70,7 +67,7 @@ fn stream_error<R: Into<StreamErrorReason>>(error: StreamError<R>) -> PyErr {
     let reason: StreamErrorReason = error.reason.into();
     Python::attach(|py| {
         let raised = || -> PyResult<PyErr> {
-            let class = py.import("temporalio.exceptions")?.getattr("StreamError")?;
+            let class = py.import("temporalio.streams")?.getattr("StreamError")?;
             let kwargs = PyDict::new(py);
             kwargs.set_item("reason", i32::from(reason))?;
             Ok(PyErr::from_value(
@@ -185,18 +182,13 @@ impl RedisStore {
         request: &[u8],
         request_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.call(py, request, |runtime, request| async move {
-            let CreateStreamRequest {
-                stream_id,
-                id_conflict_policy,
-            } = request;
-            let request = sdk::CreateStreamRequest {
-                stream_ref: stream_ref(stream_id),
-                id_conflict_policy,
-            };
-            let created = runtime.create_stream(request, request_id).await?.created;
-            Ok::<_, CreateError>(CreateStreamResponse { created })
-        })
+        self.call(
+            py,
+            request,
+            |runtime, request: CreateStreamRequest| async move {
+                runtime.create_stream(&request, &request_id).await
+            },
+        )
     }
 
     fn append_records<'py>(
@@ -205,58 +197,30 @@ impl RedisStore {
         request: &[u8],
         request_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.call(py, request, |runtime, request| async move {
-            let AppendRecordsRequest {
-                stream_id,
-                producer,
-                records,
-            } = request;
-            let request = sdk::AppendRecordsRequest {
-                r#ref: stream_ref(stream_id),
-                producer,
-                records,
-            };
-            runtime.append_records(request, request_id).await
-        })
+        self.call(
+            py,
+            request,
+            |runtime, request: AppendRecordsRequest| async move {
+                runtime.append_records(&request, &request_id).await
+            },
+        )
     }
 
     fn read_records<'py>(&self, py: Python<'py>, request: &[u8]) -> PyResult<Bound<'py, PyAny>> {
-        self.call(py, request, |runtime, request| async move {
-            let ReadRecordsRequest {
-                stream_id,
-                after_offset,
-                max_records,
-                max_bytes,
-                wait,
-            } = request;
-            let request = sdk::ReadRecordsRequest {
-                r#ref: stream_ref(stream_id),
-                after_offset,
-                max_records,
-                max_bytes,
-                wait,
-            };
-            runtime.read_records(request).await
+        self.call(py, request, |runtime, request: ReadRecordsRequest| async move {
+            runtime.read_records(&request).await
         })
     }
 
     fn describe_stream<'py>(&self, py: Python<'py>, request: &[u8]) -> PyResult<Bound<'py, PyAny>> {
-        self.call(py, request, |runtime, request| async move {
-            let DescribeStreamRequest { stream_id } = request;
-            let request = sdk::DescribeStreamRequest {
-                r#ref: stream_ref(stream_id),
-            };
-            runtime.describe_stream(request).await
-        })
+        self.call(
+            py,
+            request,
+            |runtime, request: DescribeStreamRequest| async move {
+                runtime.describe_stream(&request).await
+            },
+        )
     }
-}
-
-// Routing is complete, so the runtime reference needs no Store name.
-fn stream_ref(stream_id: String) -> Option<sdk::StreamRef> {
-    Some(sdk::StreamRef {
-        id: stream_id,
-        store: String::new(),
-    })
 }
 
 impl RedisStore {

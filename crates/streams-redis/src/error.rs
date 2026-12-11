@@ -1,7 +1,7 @@
 //! Error reasons determine whether a caller retries or stops.
 
+use crate::{StreamError, WireReason, proto::StreamErrorReason};
 use redis::{ErrorKind, ParsingError, RedisError, ServerErrorKind};
-use temporalio_streams::{StreamError, WireReason, proto::StreamErrorReason};
 
 /// An error of the Redis Store.
 #[derive(Debug, thiserror::Error)]
@@ -105,7 +105,7 @@ fn outage(error: &RedisError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use temporalio_streams::{AnyReason, AppendError, AppendReason, DescribeError, DescribeReason};
+    use crate::{AnyReason, AppendError, AppendReason, DescribeError, DescribeReason};
 
     /// Parses the error from its wire form, so its code and detail split as in a real reply.
     fn reply(text: &str) -> RedisStoreError {

@@ -16,21 +16,16 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use temporalio_common::protos::temporal::api::common::v1::Payload;
-use temporalio_streams::{
-    AppendError, CreateError, StreamError, StreamRuntime,
+use temporalio_streams_redis::{
+    AppendError, CreateError, RedisServers, RedisStore, RedisStoreOptions, StreamError,
+    StreamRuntime,
     proto::{
-        AppendRecord, AppendRecordsResponse, ClientProducer, Producer, StreamErrorReason,
-        StreamIdConflictPolicy,
-        producer::Kind,
-        sdk::{
-            AppendRecordsRequest, CreateStreamRequest, CreateStreamResponse, DescribeStreamRequest,
-            ReadRecordsRequest, StreamRef,
-        },
+        AppendRecord, AppendRecordsRequest, AppendRecordsResponse, ClientProducer,
+        CreateStreamRequest, CreateStreamResponse, DescribeStreamRequest, Payload, Producer,
+        ReadRecordsRequest, StreamErrorReason, StreamIdConflictPolicy, producer::Kind,
     },
     record::StoreLimits,
 };
-use temporalio_streams_redis::{RedisServers, RedisStore, RedisStoreOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A `redis-server` process of one test. The drop stops it, also when the test panics.
@@ -232,28 +227,28 @@ pub(crate) fn runtime(options: RedisStoreOptions) -> StreamRuntime {
 pub(crate) trait NoRequestId {
     async fn create_no_id(
         &self,
-        request: CreateStreamRequest,
+        request: &CreateStreamRequest,
     ) -> Result<CreateStreamResponse, CreateError>;
 
     async fn append_no_id(
         &self,
-        request: AppendRecordsRequest,
+        request: &AppendRecordsRequest,
     ) -> Result<AppendRecordsResponse, AppendError>;
 }
 
 impl NoRequestId for StreamRuntime {
     async fn create_no_id(
         &self,
-        request: CreateStreamRequest,
+        request: &CreateStreamRequest,
     ) -> Result<CreateStreamResponse, CreateError> {
-        self.create_stream(request, String::new()).await
+        self.create_stream(request, "").await
     }
 
     async fn append_no_id(
         &self,
-        request: AppendRecordsRequest,
+        request: &AppendRecordsRequest,
     ) -> Result<AppendRecordsResponse, AppendError> {
-        self.append_records(request, String::new()).await
+        self.append_records(request, "").await
     }
 }
 
@@ -322,33 +317,20 @@ pub(crate) fn record(data: &[u8]) -> AppendRecord {
     }
 }
 
-/// Returns the ref of the Stream `stream_id`, with no Store name.
-pub(crate) fn stream_ref(stream_id: &str) -> Option<StreamRef> {
-    Some(StreamRef {
-        id: stream_id.to_string(),
-        store: String::new(),
-    })
-}
-
 pub(crate) fn create(stream_id: &str) -> CreateStreamRequest {
     CreateStreamRequest {
-        stream_ref: stream_ref(stream_id),
+        stream_id: stream_id.to_string(),
         id_conflict_policy: StreamIdConflictPolicy::Fail as i32,
     }
 }
 
-/// Returns the answer of a create that made its Stream, which has the ref of the request.
-pub(crate) fn made(request: &CreateStreamRequest) -> CreateStreamResponse {
-    CreateStreamResponse {
-        r#ref: request.stream_ref.clone(),
-        created: true,
-    }
-}
+/// The answer of a create that made its Stream.
+pub(crate) const MADE: CreateStreamResponse = CreateStreamResponse { created: true };
 
 /// Returns an append of `records` by a client.
 pub(crate) fn append(stream_id: &str, records: &[&[u8]]) -> AppendRecordsRequest {
     AppendRecordsRequest {
-        r#ref: stream_ref(stream_id),
+        stream_id: stream_id.to_string(),
         producer: Some(client("client:test")),
         records: records.iter().map(|data| record(data)).collect(),
     }
@@ -356,7 +338,7 @@ pub(crate) fn append(stream_id: &str, records: &[&[u8]]) -> AppendRecordsRequest
 
 pub(crate) fn read(stream_id: &str, after_offset: &[u8]) -> ReadRecordsRequest {
     ReadRecordsRequest {
-        r#ref: stream_ref(stream_id),
+        stream_id: stream_id.to_string(),
         after_offset: after_offset.to_vec(),
         ..Default::default()
     }
@@ -364,7 +346,7 @@ pub(crate) fn read(stream_id: &str, after_offset: &[u8]) -> ReadRecordsRequest {
 
 pub(crate) fn describe(stream_id: &str) -> DescribeStreamRequest {
     DescribeStreamRequest {
-        r#ref: stream_ref(stream_id),
+        stream_id: stream_id.to_string(),
     }
 }
 

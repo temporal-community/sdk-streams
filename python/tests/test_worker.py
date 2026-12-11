@@ -5,6 +5,7 @@ import uuid
 from datetime import timedelta
 
 import pytest
+import temporalio.streams.workflow
 from conftest import Redis, free_port
 from temporalio import activity, workflow
 from temporalio.nexus.system.stream_service import (
@@ -32,7 +33,9 @@ async def append_in_activity(stream_id: str) -> None:
 class AppendingWorkflow:
     @workflow.run
     async def run(self, stream_id: str) -> list[str]:
-        stream = await workflow.create_stream(id=stream_id, body_type=str)
+        stream = await temporalio.streams.workflow.create_stream(
+            id=stream_id, body_type=str
+        )
         await stream.append("workflow 1")
         await workflow.execute_activity(
             append_in_activity,

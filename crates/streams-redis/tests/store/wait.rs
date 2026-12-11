@@ -5,19 +5,14 @@ use crate::{
     faults::after_outage,
     reads::until_blocked_in,
     support::{
-        Cluster, NoRequestId, Redis, append, create, keys, made, read, reason, runtime, standalone,
-        stream_ref,
+        Cluster, MADE, NoRequestId, Redis, append, create, keys, read, reason, runtime, standalone,
     },
 };
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
-use temporalio_streams::{
-    AnyReason, StreamError, StreamRuntime,
-    proto::{
-        StreamErrorReason, StreamIdConflictPolicy,
-        sdk::{CreateStreamRequest, CreateStreamResponse},
-    },
+use temporalio_streams_redis::{
+    AnyReason, RedisStoreOptions, StreamError, StreamRuntime, WaitForReplicas,
+    proto::{CreateStreamRequest, CreateStreamResponse, StreamErrorReason, StreamIdConflictPolicy},
 };
-use temporalio_streams_redis::{RedisStoreOptions, WaitForReplicas};
 
 /// Returns a Store whose writes wait for one replica, for up to `timeout`.
 fn waits(mut options: RedisStoreOptions, timeout: Duration) -> StreamRuntime {
@@ -52,39 +47,33 @@ async fn a_write_waits_for_its_replicas() {
     // a call on the connection of an earlier write would wait for that write anyway.
     let short = Duration::from_millis(100);
     let [first, second, third, fourth] = [(); 4].map(|()| waits(standalone(redis.url()), short));
-    first.create_no_id(create("s")).await.unwrap();
-    first.append_no_id(append("s", &[b"a"])).await.unwrap();
+    first.create_no_id(&create("s")).await.unwrap();
+    first.append_no_id(&append("s", &[b"a"])).await.unwrap();
 
     replica.pause();
-    let (batch, batch_id) = (append("s", &[b"b"]), "append-1".to_string());
-    assert_not_replicated(first.append_records(batch.clone(), batch_id.clone()).await);
+    let (batch, batch_id) = (append("s", &[b"b"]), "append-1");
+    assert_not_replicated(first.append_records(&batch, batch_id).await);
     // A call that finds its write done answers only once the replicas have that write.
-    assert_not_replicated(second.append_records(batch.clone(), batch_id.clone()).await);
-    let (other, other_id) = (create("other"), "create-1".to_string());
-    plain
-        .create_stream(other.clone(), other_id.clone())
-        .await
-        .unwrap();
-    assert_not_replicated(third.create_stream(other.clone(), other_id.clone()).await);
+    assert_not_replicated(second.append_records(&batch, batch_id).await);
+    let (other, other_id) = (create("other"), "create-1");
+    plain.create_stream(&other, other_id).await.unwrap();
+    assert_not_replicated(third.create_stream(&other, other_id).await);
     let found = CreateStreamRequest {
         id_conflict_policy: StreamIdConflictPolicy::UseExisting as i32,
         ..create("other")
     };
-    assert_not_replicated(fourth.create_no_id(found.clone()).await);
+    assert_not_replicated(fourth.create_no_id(&found).await);
 
     replica.resume();
-    let appended = after_outage(|| second.append_records(batch.clone(), batch_id.clone()))
+    let appended = after_outage(|| second.append_records(&batch, batch_id))
         .await
         .unwrap();
-    let created = after_outage(|| third.create_stream(other.clone(), other_id.clone())).await;
-    assert_eq!(created, Ok(made(&other)));
-    let found = after_outage(|| fourth.create_no_id(found.clone())).await;
-    let existing = CreateStreamResponse {
-        r#ref: stream_ref("other"),
-        created: false,
-    };
+    let created = after_outage(|| third.create_stream(&other, other_id)).await;
+    assert_eq!(created, Ok(MADE));
+    let found = after_outage(|| fourth.create_no_id(&found)).await;
+    let existing = CreateStreamResponse { created: false };
     assert_eq!(found, Ok(existing));
-    let all = plain.read_records(read("s", &[])).await.unwrap();
+    let all = plain.read_records(&read("s", &[])).await.unwrap();
     let bodies = all
         .records
         .iter()
@@ -99,11 +88,11 @@ async fn writes_wait_for_their_replicas_at_the_same_time() {
     let redis = Redis::start(&[]);
     let replica = redis.start_replica();
     let store = Arc::new(waits(standalone(redis.url()), Duration::from_secs(60)));
-    store.create_no_id(create("s")).await.unwrap();
+    store.create_no_id(&create("s")).await.unwrap();
     replica.pause();
     let writes = [b"a", b"b", b"c", b"d"].map(|data| {
         let store = store.clone();
-        tokio::spawn(async move { store.append_no_id(append("s", &[data])).await })
+        tokio::spawn(async move { store.append_no_id(&append("s", &[data])).await })
     });
     // Writes on one connection would block in `WAIT` one after the other.
     until_blocked_in(&redis.url(), "wait", 4).await;
@@ -119,31 +108,31 @@ async fn a_write_that_waits_gets_a_usable_connection() {
     let redis = Redis::start(&[]);
     let replica = redis.start_replica();
     let store = Arc::new(waits(standalone(redis.url()), Duration::from_secs(60)));
-    store.create_no_id(create("s")).await.unwrap();
+    store.create_no_id(&create("s")).await.unwrap();
     // The server closes the connection of the create, which is idle in the pool, as its idle
     // timeout does. The Store sends no write a second time, so the next write is an outage.
     let mut kill = redis::cmd("CLIENT");
     kill.arg("KILL").arg("TYPE").arg("normal");
     let _: i64 = kill.query_async(&mut redis.admin().await).await.unwrap();
-    let (batch, batch_id) = (append("s", &[b"a"]), "append-1".to_string());
+    let (batch, batch_id) = (append("s", &[b"a"]), "append-1");
     let unavailable = StreamErrorReason::StoreUnavailable;
     assert_eq!(
-        reason(store.append_records(batch.clone(), batch_id.clone()).await),
+        reason(store.append_records(&batch, batch_id).await),
         unavailable
     );
     // The retry of the caller runs on a new connection.
-    store.append_records(batch, batch_id).await.unwrap();
+    store.append_records(&batch, batch_id).await.unwrap();
 
     // A write that is dropped closes its connection, since its `WAIT` still blocks on the
     // server. So the next write doesn't wait behind it.
     replica.pause();
     let dropped = store.clone();
-    let dropped = tokio::spawn(async move { dropped.append_no_id(append("s", &[b"b"])).await });
+    let dropped = tokio::spawn(async move { dropped.append_no_id(&append("s", &[b"b"])).await });
     until_blocked_in(&redis.url(), "wait", 1).await;
     dropped.abort();
     until_blocked_in(&redis.url(), "wait", 0).await;
     replica.resume();
-    store.append_no_id(append("s", &[b"c"])).await.unwrap();
+    store.append_no_id(&append("s", &[b"c"])).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -152,7 +141,7 @@ async fn a_cluster_write_waits_for_the_replica_of_its_own_node() {
     let cluster = Cluster::start_with_replicas().await;
     let store = waits(cluster.options(), Duration::from_millis(100));
     // The Store connects here, while every node of the cluster answers.
-    store.create_no_id(create("first")).await.unwrap();
+    store.create_no_id(&create("first")).await.unwrap();
     // A Stream of the first node, and one of another node.
     let mut streams = [None, None];
     for id in 0.. {
@@ -169,11 +158,11 @@ async fn a_cluster_write_waits_for_the_replica_of_its_own_node() {
     };
     let request_id = "create-1".to_string();
     cluster.replicas[0].pause();
-    assert_not_replicated(store.create_stream(first.clone(), request_id.clone()).await);
+    assert_not_replicated(store.create_stream(&first, &request_id).await);
     // A `WAIT` on any other node would also answer for the first Stream.
-    let created = store.create_stream(other.clone(), request_id.clone()).await;
-    assert_eq!(created, Ok(made(&other)));
+    let created = store.create_stream(&other, &request_id).await;
+    assert_eq!(created, Ok(MADE));
     cluster.replicas[0].resume();
-    let retried = after_outage(|| store.create_stream(first.clone(), request_id.clone())).await;
-    assert_eq!(retried, Ok(made(&first)));
+    let retried = after_outage(|| store.create_stream(&first, &request_id)).await;
+    assert_eq!(retried, Ok(MADE));
 }

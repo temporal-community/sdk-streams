@@ -5,6 +5,7 @@ use crate::{
     offset::EntryId,
     options::{Millis, Wait},
     producer::{AttemptKey, RequestKey},
+    proto::{Payload, Producer},
 };
 use prost::Message;
 use redis::{
@@ -12,8 +13,6 @@ use redis::{
     ToRedisArgs, Value, aio::ConnectionLike, from_redis_value,
 };
 use std::{num::NonZeroUsize, sync::LazyLock, time::Duration};
-use temporalio_common::protos::temporal::api::common::v1::Payload;
-use temporalio_streams::proto::Producer;
 
 const STATE: &str = include_str!("../lua/state.lua");
 const WRITE: &str = include_str!("../lua/write.lua");

@@ -5,16 +5,12 @@ on:
   push:
     branches: [main]
 
-# The jobs only read the repo, and `setup-protoc` reads releases.
+# The jobs only read the repo. `setup-protoc` reads releases, because `prost-build` needs `protoc`.
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  # The commit of sdk-rust `main` whose `temporalio-streams` matches the Python SDK below, until a
-  # release has the crate. A commit doesn't move, so a later change on `main` can't break CI.
-  SDK_RUST_GIT: https://github.com/temporalio/sdk-rust
-  SDK_RUST_REF: 902ffaa666070900a9a950090fb21c50d7f24104
 
 jobs:
   lint:
@@ -29,7 +25,8 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
-      - run: scripts/patch-sdk-rust.sh
+      # The copies must match the sdk-rust commit in `CORE_REF`, and its tag if it has one.
+      - run: scripts/sync-contract.sh && git diff --exit-code && test -z "$(git status --porcelain)"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --tests -- -D warnings
       - run: >-
@@ -46,7 +43,6 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
-      - run: scripts/patch-sdk-rust.sh
       # The tests start their own `redis-server` processes.
       - name: Install Redis from the Redis apt repo
         run: |
@@ -68,7 +64,6 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
-      - run: scripts/patch-sdk-rust.sh
       # The oldest Redis that the Store works on. The image has the binary.
       - run: |
           docker create --name redis-7-0 redis:7.0
@@ -93,8 +88,6 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v6
-      - run: scripts/patch-sdk-rust.sh
-        working-directory: .
       # The tests start their own `redis-server` processes.
       - name: Install Redis from the Redis apt repo
         run: |
@@ -121,10 +114,11 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
-      - run: scripts/patch-sdk-rust.sh
       - run: cargo build --workspace --no-default-features --features fips
-      # Normal and build edges only, since the tests' own dependencies may depend on `ring`.
+      # Only normal and build edges, because test dependencies can use `ring`. The default build
+      # mustn't link it either.
       - run: |
-          tree=$(cargo tree --workspace -e normal,build --no-default-features --features fips \
-            -i ring --target all)
-          if [ -n "$tree" ]; then echo "$tree"; exit 1; fi
+          for features in "--no-default-features --features fips" ""; do
+            tree=$(cargo tree --workspace -e normal,build $features -i ring --target all)
+            if [ -n "$tree" ]; then echo "$tree"; exit 1; fi
+          done

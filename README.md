@@ -2,9 +2,11 @@
 
 Experimental.
 
-`temporalio-streams-redis` is the Redis Store of Temporal Streams. `RedisStore` implements the
-`StreamStore` trait of `temporalio-streams`, which is in
-[sdk-rust](https://github.com/temporalio/sdk-rust). It needs Redis 7.0 or later.
+`temporalio-streams-redis` is the Redis Store of Temporal Streams, written in Rust. It needs Redis
+7.0 or later. The crate has its own copy of the Stream contract of Temporal's Core SDK.
+`RedisStore` implements the `StreamStore` trait of that copy, not `temporalio_streams::StreamStore`.
+They're separate types, so a Rust bridge can't pass the Store to Core's `StreamRuntime`. Core and
+the Store exchange encoded protos instead.
 
 The unreleased [Python package](python/README.md) exposes `RedisStreamStore`.
 
@@ -14,14 +16,21 @@ Use a fresh `key_prefix` when replacing the namespace-based Store. See the
 ## Using the Store
 
 ```rust
+use std::sync::Arc;
+use temporalio_streams_redis::{
+    RedisServers, RedisStore, RedisStoreOptions, StreamRuntime, record::StoreLimits,
+};
+
 let servers = RedisServers::Standalone("redis://localhost:6379".parse()?);
 let store = RedisStore::new(RedisStoreOptions::new(servers))?;
 let runtime = StreamRuntime::new(Arc::new(store), StoreLimits::default());
 ```
 
 The Store connects at its first call. Call it through a `StreamRuntime`, which checks each request
-before the Store gets it. The runtime takes the limits of a batch, which are settings of the Stream
-config of the SDK that calls the Store. The Store has none.
+before the Store gets it. Both borrow the request, so a retry of an append doesn't copy its Records.
+The runtime takes the limits of a batch, which are settings of the Stream config of the SDK that
+calls the Store. The Store has none. The crate exports the trait, the runtime, their errors and the
+protos, so you don't need another crate.
 
 | Option | Default | Use |
 |---|---|---|
@@ -49,14 +58,23 @@ each Workflow that reads the Stream is deleted. Expired Records cannot be recove
 
 ## Building
 
-- `temporalio-streams` is unreleased. Before building, run
-  `SDK_RUST_REF=902ffaa666070900a9a950090fb21c50d7f24104 scripts/patch-sdk-rust.sh`.
-  That is the commit of sdk-rust `main` that CI uses. Use `SDK_RUST_PATH` for a local `sdk-rust`
-  checkout.
-- A bridge that builds sdk-rust from its `sdk-core` submodule patches `temporalio-common` and
-  `temporalio-streams` to those copies in `[patch.crates-io]`, so that each type exists once.
-- A FIPS build uses `default-features = false` and the `fips` feature. The default feature links
-  `ring`.
+- The Stream contract and its protos come from [sdk-rust](https://github.com/temporalio/sdk-rust)
+  at a commit on `main` after Core 0.13.0. In that contract, the Store and `StreamRuntime` take
+  their requests by reference. `crates/streams-redis/CORE_REF` has the commit. For a release, the
+  tag comes first. `crates/streams-redis/src/contract` is the `temporalio-streams` crate, with paths
+  changed to fit a module. `crates/streams-redis/protos` has the Stream protos that it compiles.
+  Don't edit these copies by hand. CI copies the recorded commit again and fails on any diff. With
+  a tag, it also fails if the tag no longer names that commit.
+- To take a release, such as `core-v0.14.0`, run `CORE_TAG=<tag> scripts/sync-contract.sh`. To
+  take a commit, run `CORE_COMMIT=<40-hex sha> scripts/sync-contract.sh`. Either one replaces both
+  copies and updates `CORE_REF`. A new contract can need changes in the Store too. With neither
+  variable, the script copies the recorded commit again. Then `git diff` shows if the copies still
+  match.
+- The crate re-exports the copied contract, such as `StreamStore`, `StreamRuntime`, `attempt`,
+  `ids`, `record` and `proto`. So a new contract can be a breaking change of this crate.
+- The build compiles the protos, so it needs `protoc`.
+- A FIPS build uses `default-features = false` and the `fips` feature. The default feature,
+  `tls-aws-lc`, uses AWS-LC as the `rustls` provider, but not in FIPS mode.
 
 ## Testing
 
