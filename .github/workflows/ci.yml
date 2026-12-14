@@ -72,11 +72,24 @@ jobs:
       - run: cargo test -- --include-ignored
 
   python:
-    name: Python package
+    name: Python package (${{ matrix.branch }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The comparison test needs the `MemoryStreamStore` of one branch, and `test_worker.py`
+        # needs the Workflow reads of the other. This is one job on `main` once both sdk-python
+        # changes are there. `make lint-code` checks the files of the first one.
+        include:
+          - branch: moe/streams-store-workflow-request-ids
+            commit: ec70f827e34b279073b7171dfae0fa3755d2cfeb
+            tests: tests/test_comparison.py tests/test_store.py
+          - branch: moe/streams-workflow-reads
+            commit: 5126d0afdae985ad7efb4d9d630546faf9e11d15
+            tests: tests/test_worker.py
     env:
       # The SDK that has Streams, until a release of it does.
-      TEMPORALIO: temporalio @ git+https://github.com/temporalio/sdk-python@moe/streams-workflow-reads
+      TEMPORALIO: temporalio @ git+https://github.com/temporalio/sdk-python@${{ matrix.commit }}
     defaults:
       run:
         working-directory: python
@@ -101,8 +114,8 @@ jobs:
       - run: uv run --no-sync maturin develop
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ruff format --check .
-      - run: uv run --no-sync pyright
-      - run: uv run --no-sync pytest
+      - run: uv run --no-sync pyright temporalio_streams_redis tests/conftest.py ${{ matrix.tests }}
+      - run: uv run --no-sync pytest ${{ matrix.tests }}
 
   fips:
     name: FIPS build takes no ring

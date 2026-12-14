@@ -80,9 +80,11 @@ class RedisStreamStore(temporalio.streams.StreamStore):
             resend_window: The number of batches of each Producer of a Stream
                 whose request id the Store remembers, 16 by default. An append of
                 the same attempt with a remembered request id writes nothing and
-                returns the offsets of the first write.
-            response_timeout: How long a call waits for Redis to respond, 5
-                seconds by default.
+                returns the offsets of the first write. The Store also remembers
+                every batch of the latest attempt of a Workflow Producer, and each
+                batch of any other Producer for at least twice ``response_timeout``.
+            response_timeout: How long a call waits for Redis to respond, with all
+                its tries, 5 seconds by default.
             wait_replicas: The number of replicas that must have a write before
                 its call succeeds, with the Redis command ``WAIT``. By default a
                 write waits for none, and a failover can lose it.

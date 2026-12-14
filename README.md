@@ -38,7 +38,7 @@ protos, so you don't need another crate.
 | `key_prefix` | `temporal-streams` | The prefix of every key |
 | `retention` | 7 days | How long a Stream stays after its create or its last written batch |
 | `fence` | `Fence::Off` | Whether a write of an earlier attempt of a Producer is refused |
-| `resend_window` | 16 | The batches of a Producer whose request id the Store remembers |
+| `resend_window` | 16 | The recent batches of a Producer whose request id the Store remembers |
 | `response_timeout` | 5 s | How long a call waits for Redis |
 | `wait` | none | The replicas that each write waits for, with `WAIT`, and for how long |
 | `max_blocking_connections` | 256 | The reads and the writes that can block at a time |
@@ -49,6 +49,9 @@ through the `SSL_CERT_FILE` variable, and the Store can't send a client certific
 
 Counts must be positive. `retention` and `wait.timeout` must be at least 1 ms.
 `response_timeout` must be positive. A Stream keeps its original retention.
+Besides the `resend_window`, the Store remembers every request id of the latest attempt of a
+Workflow Producer. It remembers each request id of any other Producer for at least its resend
+time, twice `response_timeout`.
 See the [operator guide](crates/streams-redis/docs/redis.md) for access, persistence and storage.
 
 A Workflow that reads a Stream reads the same Records again each time it replays, also after a
