@@ -4,13 +4,14 @@
 use crate::{
     reads::{page, until_blocked, waiting},
     support::{
-        Cluster, NoRequestId, Redis, Rng, append, create, describe, keys, read, reason, runtime,
-        seeds, standalone,
+        Cluster, NoRequestId, Redis, Rng, append, client, create, describe, keys, latest_key, read,
+        reason, recent_keys, runtime, seeds, standalone, workflow,
     },
 };
 use std::{sync::Arc, time::Duration};
 use temporalio_streams_redis::{
-    AnyReason, CreateReason, RedisServers, RedisStoreOptions, proto::StreamErrorReason,
+    AnyReason, CreateReason, RedisServers, RedisStoreOptions,
+    proto::{AppendRecordsRequest, StreamErrorReason},
 };
 
 const PREFIX: &str = "temporal-streams";
@@ -184,6 +185,12 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     let unavailable = StreamErrorReason::StoreUnavailable;
     store.create_no_id(&create("s")).await.unwrap();
     store.append_no_id(&append("s", &[b"a"])).await.unwrap();
+    // Each later attempt of a Workflow Producer replaces what its hash holds.
+    let attempt = |started| AppendRecordsRequest {
+        producer: Some(workflow(started)),
+        ..append("s", &[b"w"])
+    };
+    store.append_no_id(&attempt(1)).await.unwrap();
 
     // A Stream with no Record in the slot of `s`. Its first append makes its log and its
     // Producers, so its keys exist only in part while the slot migrates, on either node.
@@ -196,33 +203,64 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     let migration = Migration::start(&cluster, &meta).await;
     let (source, target) = (migration.source, migration.target);
 
-    // Redis refuses to run the first append, and nothing of it is written.
-    let refused_append = async || {
+    // Redis refuses to run an append that makes a key, and nothing of it is written. That's the
+    // first append of a Stream, and the first append of a Producer to a Stream with Records.
+    let first_of_stream = append(&fresh, &[b"x"]);
+    let first_of_producer = AppendRecordsRequest {
+        producer: Some(client("new")),
+        ..append("s", &[b"n"])
+    };
+    let refused = async |request: &AppendRecordsRequest| {
         let before = (keys_on(source).await, keys_on(target).await);
-        let error = store
-            .append_no_id(&append(&fresh, &[b"x"]))
-            .await
-            .unwrap_err();
+        let described = store.describe_stream(&describe(&request.stream_id)).await;
+        let error = store.append_no_id(request).await.unwrap_err();
         assert_eq!(StreamErrorReason::from(error.reason), unavailable);
         // The outage has the answer of Redis, and not only a timeout of the client.
         assert!(error.message.contains("TRYAGAIN"), "{error}");
-        let empty = store.describe_stream(&describe(&fresh)).await.unwrap();
-        assert!(empty.last_offset.is_empty());
+        let after = store.describe_stream(&describe(&request.stream_id)).await;
+        assert_eq!(after, described);
         assert_eq!((keys_on(source).await, keys_on(target).await), before);
-        assert!(!before.0.contains(&fresh_log) && !before.1.contains(&fresh_log));
     };
+    let refused_appends = async || {
+        let (on_source, on_target) = (keys_on(source).await, keys_on(target).await);
+        assert!(!on_source.contains(&fresh_log) && !on_target.contains(&fresh_log));
+        refused(&first_of_stream).await;
+        refused(&first_of_producer).await;
+    };
+    refused_appends().await;
 
-    // The source still has every key of the Stream, so it serves it.
+    // The source still has every key of the Stream, so it serves it. A new period replaces what a
+    // hash of the client holds, and the test makes it start now.
+    let [recent_0, recent_1] = recent_keys(PREFIX, "s", &client("client:test"));
+    for key in [&recent_0, &recent_1] {
+        let _: i64 = redis::cmd("HINCRBY")
+            .arg(key)
+            .arg("p")
+            .arg(-2)
+            .query_async(&mut source.admin().await)
+            .await
+            .unwrap();
+    }
     store.append_no_id(&append("s", &[b"b"])).await.unwrap();
-    refused_append().await;
+    store.append_no_id(&attempt(2)).await.unwrap();
 
+    let latest = latest_key(PREFIX, "s", &workflow(1));
     migration
-        .move_keys(&[&meta, &log, &producers, &fresh_meta])
+        .move_keys(&[
+            &meta,
+            &log,
+            &producers,
+            &latest,
+            &recent_0,
+            &recent_1,
+            &fresh_meta,
+        ])
         .await;
     // The target has every key, and the source redirects each call to it.
+    store.append_no_id(&attempt(3)).await.unwrap();
     let third = store.append_no_id(&append("s", &[b"c"])).await.unwrap();
     let all = store.read_records(&read("s", &[])).await.unwrap();
-    assert_eq!(all.records.len(), 3);
+    assert_eq!(all.records.len(), 6);
     assert_eq!(all.records.last().unwrap().offset, third.last_offset);
     // A read that waits can't block while the slot migrates, so it polls and still gets a Record.
     let request = waiting("s", &third.last_offset, 60);
@@ -233,7 +271,7 @@ async fn a_stream_is_served_while_its_slot_migrates() {
         waiting_read.await.unwrap(),
         Ok(page(&fourth.first_offset, b"d"))
     );
-    refused_append().await;
+    refused_appends().await;
 
     migration.finish().await;
     let request = append(&fresh, &[b"x"]);

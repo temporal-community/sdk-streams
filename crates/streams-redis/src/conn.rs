@@ -250,9 +250,11 @@ async fn connect(servers: &RedisServers, response_timeout: Duration) -> RedisRes
             let nodes = std::iter::once(first).chain(rest);
             // Bound retry delays so migration errors return to the caller.
             let pause = u64::try_from(response_timeout.as_millis() / 20).unwrap_or(u64::MAX);
+            // The resend time counts on a call that ends, with all its tries, at this timeout.
             let client = ClusterClient::builder(nodes.map(|node| node.info().clone()))
                 .connection_timeout(response_timeout)
                 .response_timeout(response_timeout)
+                .overall_response_timeout(Some(response_timeout))
                 .retries(16)
                 .min_retry_wait(pause / 2)
                 .max_retry_wait(pause)

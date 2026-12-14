@@ -8,6 +8,7 @@ use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroUsize,
     sync::Arc,
+    time::Instant,
 };
 use temporalio_streams_redis::{
     Fence, RedisStore, RedisStoreOptions, StreamRuntime, StreamStore, WaitForReplicas,
@@ -73,6 +74,7 @@ async fn run_seeds<C: ConnectionLike + Clone>(
 type AttemptKey = [u8; ATTEMPT_KEY_LEN];
 
 /// A batch that the Store accepted, as it remembers one.
+#[derive(Clone)]
 struct Batch {
     attempt: AttemptKey,
     request_id: String,
@@ -84,6 +86,10 @@ struct Batch {
 struct Writer {
     newest_attempt: Option<AttemptKey>,
     batches: VecDeque<Batch>,
+    /// For a Workflow Producer, each batch since its newest attempt first wrote.
+    latest: Vec<Batch>,
+    /// For any other Producer, each batch. The `deadline` of a seed keeps it in one resend time.
+    recent: Vec<Batch>,
 }
 
 /// What the test knows of one Stream.
@@ -157,12 +163,16 @@ struct Run<C> {
     known: HashMap<String, Known>,
     /// The appends that the test sent with their request ids, the newest last, for the resends.
     sent: Vec<(AppendRecordsRequest, String)>,
+    /// When the seed must end, since the model remembers each batch of a Producer that isn't a
+    /// Workflow Producer until then. That's one resend time, twice `response_timeout`.
+    deadline: Instant,
 }
 
 impl<C: ConnectionLike> Run<C> {
     fn new(options: &impl Fn() -> RedisStoreOptions, admin: C, seed: u64) -> Self {
         let mut rng = Rng::new(seed);
         let prefix = format!("rules-{seed}");
+        let deadline = Instant::now() + options().response_timeout * 2;
         // Each Store has its own fence and window, so a Stream gets writes of both settings.
         let stores = [(); 2].map(|()| {
             let (fence, window) = (rng.pick(&[Fence::Off, Fence::On]), rng.pick(&WINDOWS));
@@ -186,6 +196,7 @@ impl<C: ConnectionLike> Run<C> {
             rng,
             known: STREAMS.map(|id| (id.to_string(), Known::default())).into(),
             sent: Vec::new(),
+            deadline,
         }
     }
 
@@ -204,6 +215,11 @@ impl<C: ConnectionLike> Run<C> {
             let expected = self.expected(&call, fence);
             let before = snapshot(&mut self.admin, &self.prefix, &stream_id).await;
             let answer = self.send(&call, &self.stores[via]).await;
+            assert!(
+                Instant::now() < self.deadline,
+                "seed {} ran longer than the resend time, so its model no longer holds",
+                self.seed
+            );
             match expected {
                 Expected::Unchanged(wanted) => {
                     assert_eq!(answer, wanted, "{context}");
@@ -280,7 +296,12 @@ impl<C: ConnectionLike> Run<C> {
             true => (
                 AppendRecordsRequest {
                     stream_id,
-                    producer: Some(producer(&mut self.rng)),
+                    // Some batches come from an attempt that wrote before, as a Workflow Task
+                    // appends many times.
+                    producer: match !recent.is_empty() && self.rng.chance(30) {
+                        true => self.rng.pick(recent).0.producer,
+                        false => Some(producer(&mut self.rng)),
+                    },
                     records,
                 },
                 match self.rng.chance(30) {
@@ -289,7 +310,13 @@ impl<C: ConnectionLike> Run<C> {
                 },
             ),
             false => {
-                let (mut again, request_id) = self.rng.pick(recent);
+                // A resend far past the window still has its answer in the hash of a Workflow
+                // Producer.
+                let earlier = match self.rng.chance(75) {
+                    true => recent,
+                    false => &self.sent[..],
+                };
+                let (mut again, request_id) = self.rng.pick(earlier);
                 // The same Producer and request id from another attempt is no resend.
                 if self.rng.chance(15) {
                     let (writer, _) = writer_of(again.producer.as_ref().unwrap());
@@ -411,7 +438,10 @@ impl<C: ConnectionLike> Run<C> {
                 }
                 let (writer, attempt) = writer_of(request.producer.as_ref().unwrap());
                 let writer = known.writers.get(&writer);
-                let resent = writer.into_iter().flat_map(|w| &w.batches).find(|batch| {
+                let remembered = writer.into_iter();
+                let mut remembered =
+                    remembered.flat_map(|w| w.batches.iter().chain(&w.latest).chain(&w.recent));
+                let resent = remembered.find(|batch| {
                     !request_id.is_empty()
                         && batch.request_id == *request_id
                         && batch.attempt == attempt
@@ -511,12 +541,22 @@ impl<C: ConnectionLike> Run<C> {
         assert_eq!(appended.last_offset, known.newest(), "{context}");
         let (writer, attempt) = writer_of(producer);
         let writer = known.writers.entry(writer).or_default();
+        let later = writer.newest_attempt < Some(attempt);
         writer.newest_attempt = writer.newest_attempt.max(Some(attempt));
-        writer.batches.push_front(Batch {
+        let batch = Batch {
             attempt,
             request_id: request_id.clone(),
             answer: appended.clone(),
-        });
+        };
+        if matches!(producer.kind, Some(Kind::Workflow(_))) {
+            if later {
+                writer.latest.clear();
+            }
+            writer.latest.push(batch.clone());
+        } else {
+            writer.recent.push(batch.clone());
+        }
+        writer.batches.push_front(batch);
         // The Store that appends cuts the list at its own window.
         writer.batches.truncate(window);
     }

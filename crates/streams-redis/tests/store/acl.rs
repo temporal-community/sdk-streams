@@ -4,13 +4,16 @@
 use crate::{
     cluster::Migration,
     reads::{page, until_blocked, waiting},
-    support::{Cluster, NoRequestId, Redis, append, create, describe, keys, read, reason, runtime},
+    support::{
+        Cluster, NoRequestId, Redis, append, client, create, describe, keys, read, reason,
+        recent_keys, runtime, workflow,
+    },
 };
 use redis::aio::ConnectionLike;
 use std::{collections::BTreeSet, num::NonZeroUsize, sync::Arc};
 use temporalio_streams_redis::{
     RedisServers, RedisStoreOptions, StreamRuntime, WaitForReplicas,
-    proto::{ReadRecordsResponse, StreamErrorReason},
+    proto::{AppendRecordsRequest, ReadRecordsResponse, StreamErrorReason},
 };
 
 const DOCS: &str = include_str!("../../docs/redis.md");
@@ -113,6 +116,12 @@ async fn run_roles(producer: &StreamRuntime, reader: &Arc<StreamRuntime>, blocks
     // A read with no wait, which runs only the script.
     let rest = reader.read_records(&read("s", &first.last_offset)).await;
     assert_eq!(rest, Ok(ReadRecordsResponse::default()));
+    // An append of a Workflow Producer also writes the hash of its latest attempt.
+    let ours = AppendRecordsRequest {
+        producer: Some(workflow(1)),
+        ..append("s", &[b"b"])
+    };
+    producer.append_no_id(&ours).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -180,9 +189,16 @@ async fn a_user_with_the_documented_access_runs_its_role_on_a_cluster() {
         .await
         .unwrap();
     let [moved_meta, moved_log, moved_producers] = keys(PREFIX, "moves");
+    let [recent_0, recent_1] = recent_keys(PREFIX, "moves", &client("client:test"));
     let migration = Migration::start(&cluster, &moved_meta).await;
     migration
-        .move_keys(&[&moved_meta, &moved_log, &moved_producers])
+        .move_keys(&[
+            &moved_meta,
+            &moved_log,
+            &moved_producers,
+            &recent_0,
+            &recent_1,
+        ])
         .await;
     let second = producer
         .append_no_id(&append("moves", &[b"b"]))

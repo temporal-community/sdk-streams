@@ -5,6 +5,7 @@
 
 import os
 import random
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -40,8 +41,12 @@ from temporalio_streams_redis import RedisStreamStore
 
 CONTEXT = StreamStoreCallContext()
 
-# The batches that a Store remembers for a Producer. It's small, so a seed passes its edge.
+# The window of each Store. It's small, so the replaced attempts of a Workflow Producer pass its
+# edge. A Store keeps the batches of other Producers for longer than a seed runs.
 WINDOW = 3
+# The default resend time of both Stores, in seconds. The two Stores agree only while a seed runs
+# inside it, since the Redis Store keeps a batch for one to two resend times.
+RESEND_TIME = 10
 # The calls of one seed. All the Producers share them, so more Producers need more
 # calls for a seed to pass the edge of the window as often.
 STEPS = 200
@@ -217,10 +222,11 @@ class Calls:
         kind = batch.producer.WhichOneof("kind")
         earlier = self.sent.setdefault((stream_id, kind), [])
         if earlier and rng.random() < 0.4:
-            # The request id of a batch around the place where a Store forgets one. With the
-            # earlier Producer it's a resend. A new Producer of the kind can have another
-            # attempt or other ids, and then it isn't a resend.
-            again, request_id = rng.choice(earlier[-(WINDOW + 2) :])
+            # A recent batch of the kind, or any batch of a Workflow Producer. With the earlier
+            # Producer it's a resend. A new Producer of the kind can have another attempt or
+            # other ids, and then it isn't.
+            pool = earlier if kind == "workflow" else earlier[-(WINDOW + 2) :]
+            again, request_id = rng.choice(pool)
             if rng.random() < 0.85:
                 batch.producer.CopyFrom(again.producer)
         elif rng.random() < 0.7:
@@ -244,6 +250,7 @@ async def test_the_redis_store_answers_as_the_memory_store(redis: Redis, fence: 
             )
         )
         memory_side = Side(MemoryStreamStore(fence=fence, resend_window=WINDOW))
+        deadline = time.monotonic() + RESEND_TIME
         for step in range(STEPS):
             records = {
                 stream: len(found) for stream, found in redis_side.offsets.items()
@@ -251,6 +258,9 @@ async def test_the_redis_store_answers_as_the_memory_store(redis: Redis, fence: 
             call, request_id, after_rank = calls.next(records)
             on_redis = await redis_side.answer(call, request_id, after_rank)
             in_memory = await memory_side.answer(call, request_id, after_rank)
+            assert time.monotonic() < deadline, (
+                f"seed {seed} ran longer than the resend time, so the Stores can differ"
+            )
             note = (
                 f"seed {seed}, fence {fence}, step {step}, request id {request_id!r}, "
                 f"after place {after_rank}"

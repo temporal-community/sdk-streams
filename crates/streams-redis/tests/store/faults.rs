@@ -3,7 +3,7 @@
 
 use crate::support::{
     MADE, NoRequestId, Proxy, Redis, append, create, describe, free_port, keys, read, reason,
-    runtime, snapshot, standalone,
+    runtime, send_raw, snapshot, standalone,
 };
 use std::{future::Future, time::Duration};
 use temporalio_streams_redis::{AnyReason, RedisStoreError, StreamError, proto::StreamErrorReason};
@@ -156,6 +156,40 @@ async fn a_lost_reply_is_an_outage_and_its_retry_writes_nothing() {
     let page = store.read_records(&read("s", &[])).await.unwrap();
     let offsets: Vec<_> = page.records.iter().map(|record| &record.offset).collect();
     assert_eq!(offsets, [&appended.first_offset, &appended.last_offset]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Redis"]
+async fn a_late_retry_of_a_call_with_no_request_id_writes_nothing() {
+    let redis = Redis::start(&[]);
+    let proxy = Proxy::start(redis.port).await;
+    let mut admin = redis.admin().await;
+    let store = runtime(standalone(proxy.url()));
+    store.create_no_id(&create("s")).await.unwrap();
+    let first = store.append_no_id(&append("s", &[b"a"])).await.unwrap();
+    // The cluster client sends a call again with the same random request key. More batches than
+    // the window holds come before this one.
+    let call = proxy.last_script();
+    for _ in 0..20 {
+        store.append_no_id(&append("s", &[b"b"])).await.unwrap();
+    }
+    let [_, log, _] = keys("temporal-streams", "s");
+    let records = async |admin: &mut redis::aio::MultiplexedConnection| -> usize {
+        redis::cmd("XLEN")
+            .arg(&log)
+            .query_async(admin)
+            .await
+            .unwrap()
+    };
+    let before = records(&mut admin).await;
+    let reply = send_raw(redis.port, &call).await;
+    let (ms, first_seq, last_seq): (u64, u64, u64) = redis::from_redis_value(reply).unwrap();
+    let offset = |seq: u64| [ms.to_be_bytes(), seq.to_be_bytes()].concat();
+    assert_eq!(
+        (offset(first_seq), offset(last_seq)),
+        (first.first_offset, first.last_offset)
+    );
+    assert_eq!(records(&mut admin).await, before);
 }
 
 #[tokio::test(flavor = "multi_thread")]
