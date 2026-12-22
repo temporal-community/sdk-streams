@@ -47,7 +47,7 @@ A Worker of this client uses the same Store for its Activities and Workflows.
 | `key_prefix` | `temporal-streams` | The prefix of every key |
 | `retention` | 7 days | How long a Stream stays after its create or its last written batch |
 | `fence` | `False` | Refuse a write of an earlier attempt of a Producer |
-| `resend_window` | 16 | The batches of a Producer whose request id the Store remembers |
+| `resend_window` | 16 | The recent batches of a Producer whose request id the Store remembers |
 | `response_timeout` | 5 s | How long a call waits for Redis |
 | `wait_replicas` | none | The replicas that must have a write, with `WAIT` |
 | `wait_timeout` | 1 s | How long a write waits for its replicas |
@@ -56,6 +56,9 @@ A Worker of this client uses the same Store for its Activities and Workflows.
 
 The URL sets the credentials and TLS. A Redis key has no Temporal namespace, so give each
 namespace its own `key_prefix`. A Stream keeps the `retention` of the Store that created it.
+Besides the `resend_window`, the Store remembers every request id of the latest attempt of a
+Workflow Producer. It remembers each request id of any other Producer for at least its resend
+time, twice `response_timeout`.
 `crates/streams-redis/docs/redis.md` describes what the Store keeps in Redis, and the access that
 its Redis user needs.
 

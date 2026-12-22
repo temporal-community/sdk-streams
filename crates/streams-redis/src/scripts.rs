@@ -165,6 +165,8 @@ pub(crate) struct AppendArgs<'a> {
     pub(crate) request: RequestKey,
     pub(crate) fence: Fence,
     pub(crate) window: NonZeroUsize,
+    pub(crate) resend_time: Millis,
+    pub(crate) period_offset: u64,
     pub(crate) then: AfterWrite,
     pub(crate) producer: &'a Producer,
     pub(crate) bodies: Vec<Vec<u8>>,
@@ -183,6 +185,8 @@ impl ToRedisArgs for AppendArgs<'_> {
             .write_redis_args(out);
         self.then.write_redis_args(out);
         out.write_arg(&self.producer.encode_to_vec());
+        self.resend_time.write_redis_args(out);
+        self.period_offset.write_redis_args(out);
         self.bodies.write_redis_args(out);
     }
 }

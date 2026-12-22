@@ -4,14 +4,14 @@ use crate::{
     AppendError, CreateError, DescribeError, ReadError, RedisStoreOptions, StreamStore,
     conn::Connections,
     error::{RedisStoreError, RedisStoreResult},
-    keys::StreamKeys,
+    keys::{ProducerDigest, StreamKeys},
     offset::EntryId,
     options::Settings,
     producer::{producer_keys, request_key},
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
         DescribeStreamRequest, DescribeStreamResponse, Producer, ReadRecordsRequest,
-        ReadRecordsResponse, StreamIdConflictPolicy, StreamRecord,
+        ReadRecordsResponse, StreamIdConflictPolicy, StreamRecord, producer::Kind,
     },
     scripts::{
         self, AppendArgs, Appended, CreateArgs, Created, Existing, NoArgs, Page, ReadArgs,
@@ -123,7 +123,8 @@ impl RedisStore {
         request_id: &str,
     ) -> Result<AppendRecordsResponse, AppendError> {
         let producer = request.producer.as_ref().unwrap_or(&NO_PRODUCER);
-        let (field, attempt) = producer_keys(producer)?;
+        let (field, attempt, kind) = producer_keys(producer)?;
+        let digest = ProducerDigest::from(field.as_slice());
         let bodies = request.records.iter().map(|record| {
             let body = record.body.as_ref().ok_or_else(|| {
                 RedisStoreError::Invalid("A Record of the append has no body".to_string())
@@ -136,12 +137,25 @@ impl RedisStore {
             request: request_key(&attempt, request_id),
             fence: self.settings.fence,
             window: self.settings.resend_window,
+            resend_time: self.settings.resend_time,
+            period_offset: digest.offset(self.settings.resend_time),
             then: self.settings.wait.into(),
             producer,
             bodies: bodies.collect::<Result<_, _>>()?,
         };
-        let keys = self.keys(&request.stream_id)?;
-        let keys = [keys.meta(), keys.log(), keys.producers()];
+        let stream = self.keys(&request.stream_id)?;
+        let mut keys = vec![stream.meta(), stream.log(), stream.producers()];
+        match kind {
+            // After one Worker replaced another, Core can send any append of the latest attempt
+            // of a Workflow Task again, so its hash keeps every batch of that attempt.
+            Kind::Workflow(_) => keys.push(stream.latest(&digest)),
+            // A client or an Activity can have many appends in flight, and the window can lose
+            // the first ones before the retries of the Store end.
+            Kind::LocalActivity(_)
+            | Kind::WorkflowActivity(_)
+            | Kind::StandaloneActivity(_)
+            | Kind::Client(_) => keys.extend(stream.recent(&digest)),
+        }
         let call = ScriptCall::write(&scripts::APPEND, &keys, args);
         let appended: Appended = self.write(&call).await?;
         Ok(AppendRecordsResponse {

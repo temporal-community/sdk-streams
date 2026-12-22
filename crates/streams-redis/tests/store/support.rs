@@ -4,6 +4,7 @@ use redis::{
     aio::{ConnectionLike, MultiplexedConnection},
     cluster_async::ClusterConnection,
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
@@ -19,10 +20,12 @@ use std::{
 use temporalio_streams_redis::{
     AppendError, CreateError, RedisServers, RedisStore, RedisStoreOptions, StreamError,
     StreamRuntime,
+    attempt::producer_key,
     proto::{
         AppendRecord, AppendRecordsRequest, AppendRecordsResponse, ClientProducer,
         CreateStreamRequest, CreateStreamResponse, DescribeStreamRequest, Payload, Producer,
-        ReadRecordsRequest, StreamErrorReason, StreamIdConflictPolicy, producer::Kind,
+        ReadRecordsRequest, StreamErrorReason, StreamIdConflictPolicy, WorkflowProducer,
+        WorkflowTaskAttempt, producer::Kind,
     },
     record::StoreLimits,
 };
@@ -252,11 +255,60 @@ impl NoRequestId for StreamRuntime {
     }
 }
 
+/// Returns the start of each key of a Stream, as `docs/redis.md` gives it.
+fn base(prefix: &str, stream_id: &str) -> String {
+    let id = stream_id.replace('%', "%25").replace('}', "%7D");
+    format!("{prefix}:{{{id}}}")
+}
+
 /// Returns the three keys of a Stream, as `docs/redis.md` gives them.
 pub(crate) fn keys(prefix: &str, stream_id: &str) -> [String; 3] {
-    let id = stream_id.replace('%', "%25").replace('}', "%7D");
-    ["meta", "log", "producers"].map(|part| format!("{prefix}:{{{id}}}:{part}"))
+    ["meta", "log", "producers"].map(|part| format!("{}:{part}", base(prefix, stream_id)))
 }
+
+/// Returns the digest of a Producer that the keys of its hashes have, as `docs/redis.md` gives it.
+fn digest(producer: &Producer) -> String {
+    let digest = Sha256::digest(producer_key(producer).unwrap());
+    digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Returns the key of the latest attempt of a Workflow Producer.
+pub(crate) fn latest_key(prefix: &str, stream_id: &str, producer: &Producer) -> String {
+    format!("{}:latest:{}", base(prefix, stream_id), digest(producer))
+}
+
+/// Returns the two keys of the resend time of any other Producer.
+pub(crate) fn recent_keys(prefix: &str, stream_id: &str, producer: &Producer) -> [String; 2] {
+    let recent = format!("{}:recent:{}", base(prefix, stream_id), digest(producer));
+    [0, 1].map(|bucket| format!("{recent}:{bucket}"))
+}
+
+/// Returns where the periods of a Producer start within the resend time, in ms.
+pub(crate) fn period_offset(producer: &Producer, resend_time: u64) -> u64 {
+    let digest = Sha256::digest(producer_key(producer).unwrap());
+    u64::from_be_bytes(digest[..8].try_into().unwrap()) % resend_time
+}
+
+/// Returns the period of the newer hash of a Producer's resend time.
+pub(crate) async fn period(admin: &mut impl ConnectionLike, recent: &[String; 2]) -> u64 {
+    let mut periods: Vec<u64> = Vec::new();
+    for key in recent {
+        let held: u64 = redis::cmd("HGET")
+            .arg(key)
+            .arg("p")
+            .query_async(admin)
+            .await
+            .unwrap();
+        periods.push(held);
+    }
+    periods.into_iter().max().unwrap()
+}
+
+/// A hash and its expiry.
+type Hash = (BTreeMap<Vec<u8>, Vec<u8>>, i64);
 
 /// What the keys of a Stream hold and when they expire, so a test can show that a call changed
 /// nothing. A hash is in the order of its fields, since Redis keeps no order of them.
@@ -266,6 +318,8 @@ pub(crate) struct Snapshot {
     producers: BTreeMap<Vec<u8>, Vec<u8>>,
     log: redis::Value,
     expiries: [i64; 3],
+    /// The hashes of the Producers, by key.
+    hashes: BTreeMap<String, Hash>,
 }
 
 pub(crate) async fn snapshot(
@@ -284,11 +338,25 @@ pub(crate) async fn snapshot(
         pipe.cmd("PEXPIRETIME").arg(key);
     }
     let (meta, producers, log, a, b, c) = pipe.query_async(admin).await.unwrap();
+    // On a cluster, `KEYS` asks each primary. The key of a Producer's hash has two more parts.
+    let pattern = format!("{}:*:*", base(prefix, stream_id));
+    let names: Vec<String> = redis::cmd("KEYS")
+        .arg(pattern)
+        .query_async(admin)
+        .await
+        .unwrap();
+    let mut hashes = BTreeMap::new();
+    for name in names {
+        let mut pipe = redis::pipe();
+        pipe.cmd("HGETALL").arg(&name).cmd("PEXPIRETIME").arg(&name);
+        hashes.insert(name, pipe.query_async(admin).await.unwrap());
+    }
     Snapshot {
         meta,
         producers,
         log,
         expiries: [a, b, c],
+        hashes,
     }
 }
 
@@ -304,6 +372,23 @@ pub(crate) fn client(id: &str) -> Producer {
         kind: Some(Kind::Client(ClientProducer {
             namespace: "default".to_string(),
             id: id.to_string(),
+        })),
+    }
+}
+
+/// Returns the Producer of a Workflow Task, at the attempt that started at `started_event_id`.
+pub(crate) fn workflow(started_event_id: i64) -> Producer {
+    Producer {
+        kind: Some(Kind::Workflow(WorkflowProducer {
+            namespace: "default".to_string(),
+            workflow_id: "w".to_string(),
+            run_id: "r".to_string(),
+            workflow_task_id: 2,
+            attempt: Some(WorkflowTaskAttempt {
+                started_event_id,
+                attempt: 1,
+                started_time: None,
+            }),
         })),
     }
 }
@@ -394,6 +479,8 @@ pub(crate) fn seeds(count: u64) -> Vec<u64> {
 pub(crate) struct Proxy {
     pub(crate) port: u16,
     lose: Arc<AtomicBool>,
+    /// The bytes of the last script call, so a test can send it again as its client would.
+    last_script: Arc<parking_lot::Mutex<Vec<u8>>>,
     accept: tokio::task::JoinHandle<()>,
 }
 
@@ -407,12 +494,23 @@ impl Proxy {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let armed = lose.clone();
+        let last_script = Arc::<parking_lot::Mutex<Vec<u8>>>::default();
+        let recorder = last_script.clone();
         let accept = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
-                tokio::spawn(relay(client, target, armed.clone()));
+                tokio::spawn(relay(client, target, armed.clone(), recorder.clone()));
             }
         });
-        Self { port, lose, accept }
+        Self {
+            port,
+            lose,
+            last_script,
+            accept,
+        }
+    }
+
+    pub(crate) fn last_script(&self) -> Vec<u8> {
+        self.last_script.lock().clone()
     }
 
     pub(crate) fn url(&self) -> String {
@@ -431,7 +529,29 @@ impl Drop for Proxy {
     }
 }
 
-async fn relay(client: tokio::net::TcpStream, target: u16, lose: Arc<AtomicBool>) {
+/// Sends the bytes of a command to the Redis at `port` on a new connection, and returns its reply.
+pub(crate) async fn send_raw(port: u16, command: &[u8]) -> redis::Value {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    stream.write_all(command).await.unwrap();
+    let (mut reply, mut chunk) = (Vec::new(), [0; 1024]);
+    loop {
+        let read = stream.read(&mut chunk).await.unwrap();
+        assert!(read > 0, "Redis closed the connection before its reply");
+        reply.extend_from_slice(&chunk[..read]);
+        if let Ok(value) = redis::parse_redis_value(&reply) {
+            return value;
+        }
+    }
+}
+
+async fn relay(
+    client: tokio::net::TcpStream,
+    target: u16,
+    lose: Arc<AtomicBool>,
+    last_script: Arc<parking_lot::Mutex<Vec<u8>>>,
+) {
     let Ok(server) = tokio::net::TcpStream::connect(("127.0.0.1", target)).await else {
         return;
     };
@@ -443,6 +563,9 @@ async fn relay(client: tokio::net::TcpStream, target: u16, lose: Arc<AtomicBool>
         let mut chunk = [0; 16 * 1024];
         while let Ok(read @ 1..) = from_client.read(&mut chunk).await {
             let script = chunk[..read].windows(7).any(|bytes| bytes == b"EVALSHA");
+            if script {
+                *last_script.lock() = chunk[..read].to_vec();
+            }
             if script && lose.swap(false, Ordering::SeqCst) {
                 cut.store(true, Ordering::SeqCst);
             }
