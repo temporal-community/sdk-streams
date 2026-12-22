@@ -207,7 +207,8 @@ impl Sender {
     // It sends the next request after the answer of the one before, or once no caller of that one
     // is left. The try numbers then keep a late try of it from writing after the next.
     async fn run(self) {
-        let keys = StreamKeys::new(&self.link.settings.key_prefix, &self.stream_id);
+        let settings = &self.link.settings;
+        let keys = StreamKeys::new(&settings.key_prefix, settings.buckets, &self.stream_id);
         loop {
             let calls = self.next_request();
             if calls.is_empty() {
@@ -450,6 +451,7 @@ impl Sender {
 impl Link {
     /// Runs the append script once for the calls that a request sends.
     async fn append(&self, request: &Request<'_>) -> RedisStoreResult<Tried<Vec<Appended>>> {
+        self.check_buckets(CallKind::Write).await?;
         let conns = self.conns().await?;
         let (at, answer, waited) = match self.settings.wait {
             None => {

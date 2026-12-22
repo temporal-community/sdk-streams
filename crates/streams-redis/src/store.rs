@@ -1,11 +1,11 @@
 //! Lua scripts prevent interleaved checks and writes. Redis does not roll back script errors.
 
 use crate::{
-    AppendError, CreateError, DescribeError, ReadError, RedisStoreOptions, StreamStore,
+    AppendError, Buckets, CreateError, DescribeError, ReadError, RedisStoreOptions, StreamStore,
     appends::Queues,
-    conn::{Connections, WriteAndWait},
+    conn::{CallKind, Connections, WriteAndWait},
     error::{RedisStoreError, RedisStoreResult},
-    keys::{ProducerDigest, StreamKeys},
+    keys::{ProducerDigest, StreamKeys, buckets_key},
     offset::EntryId,
     options::{Settings, Wait},
     producer::{producer_keys, request_key},
@@ -20,8 +20,11 @@ use crate::{
 };
 use futures_util::future::BoxFuture;
 use prost::Message;
-use redis::FromRedisValue;
-use std::{sync::Arc, time::Duration};
+use redis::{Cmd, ExistenceCheck, FromRedisValue, SetOptions, Value};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::{sync::OnceCell, time::Instant};
 
 const PAGE_RECORDS: usize = 1000;
@@ -45,6 +48,8 @@ pub struct RedisStore {
 pub(crate) struct Link {
     pub(crate) settings: Settings,
     conns: OnceCell<Connections>,
+    // Set once Redis has the count of buckets of the settings.
+    buckets_match: OnceLock<()>,
 }
 
 impl RedisStore {
@@ -55,6 +60,7 @@ impl RedisStore {
         let link = Link {
             settings: options.try_into()?,
             conns: OnceCell::new(),
+            buckets_match: OnceLock::new(),
         };
         Ok(Self {
             link: Arc::new(link),
@@ -69,7 +75,12 @@ impl RedisStore {
                 "The request has no stream_id".to_string(),
             ));
         }
-        Ok(StreamKeys::new(&self.link.settings.key_prefix, stream_id))
+        let settings = &self.link.settings;
+        Ok(StreamKeys::new(
+            &settings.key_prefix,
+            settings.buckets,
+            stream_id,
+        ))
     }
 
     async fn create(
@@ -209,17 +220,64 @@ impl Link {
         Ok(self.conns.get_or_try_init(open).await?)
     }
 
+    /// Checks that Redis has the count of buckets of the settings for the key prefix, until it once
+    /// has. A write records the count when Redis has none. A read then goes on, since no Store has
+    /// written a Stream of the prefix.
+    pub(crate) async fn check_buckets(&self, call: CallKind) -> RedisStoreResult<()> {
+        if self.buckets_match.get().is_some() {
+            return Ok(());
+        }
+        let key = buckets_key(&self.settings.key_prefix);
+        let option = self.settings.buckets;
+        let command = match call {
+            // The answer is the count of a Store that recorded one first, or none.
+            CallKind::Write => {
+                let first = SetOptions::default().conditional_set(ExistenceCheck::NX);
+                Cmd::set_options(&key, option, first.get(true))
+            }
+            CallKind::Read => Cmd::get(&key),
+        };
+        // The `SET` gets no `WAIT`, also with the `wait` option. A `WAIT` covers what its own
+        // connection wrote, and the `SET` of a Store that finds the count writes nothing.
+        let mut conn = self.conns().await?.shared();
+        let recorded = match command.query_async::<Value>(&mut conn).await {
+            Ok(value) => {
+                Option::<Buckets>::from_redis_value(value).map_err(|error| error.to_string())
+            }
+            Err(error) if error.code() == Some("WRONGTYPE") => Err(error.to_string()),
+            Err(error) => return Err(error.into()),
+        };
+        let recorded = match (call, recorded) {
+            (_, Err(detail)) => return Err(RedisStoreError::BucketsUnreadable { key, detail }),
+            (_, Ok(Some(recorded))) => recorded,
+            (CallKind::Write, Ok(None)) => option,
+            (CallKind::Read, Ok(None)) => return Ok(()),
+        };
+        if recorded != option {
+            return Err(RedisStoreError::BucketsDiffer {
+                key,
+                recorded,
+                option,
+            });
+        }
+        self.buckets_match.get_or_init(|| ());
+        Ok(())
+    }
+
     async fn run<T: FromRedisValue>(&self, call: &ScriptCall) -> RedisStoreResult<T> {
+        self.check_buckets(CallKind::Read).await?;
         let mut conn = self.conns().await?.shared();
         Ok(T::from_redis_value(call.run(&mut conn).await?)?)
     }
 
     pub(crate) async fn write<T: FromRedisValue>(&self, call: &ScriptCall) -> RedisStoreResult<T> {
+        self.check_buckets(CallKind::Write).await?;
+        let conns = self.conns().await?;
         let Some(wait) = self.settings.wait else {
-            return self.run(call).await;
+            return Ok(T::from_redis_value(call.run(&mut conns.shared()).await?)?);
         };
         let write = WriteAndWait { call, wait };
-        let (answer, acknowledged) = self.conns().await?.write_and_wait(&write).await?;
+        let (answer, acknowledged) = conns.write_and_wait(&write).await?;
         let answer = T::from_redis_value(answer)?;
         replicated(wait, acknowledged)?;
         Ok(answer)

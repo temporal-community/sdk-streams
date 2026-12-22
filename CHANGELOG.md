@@ -25,3 +25,10 @@
   Each Store keeps the number of its newest try in one more key of the Stream for an hour, and a
   Store whose count is behind that number passes it after one refused try.
 - The Redis Store refuses a `wait.timeout` that isn't more than 100 ms below `response_timeout`.
+- The Redis Store keeps the Streams of a key prefix in a fixed number of buckets. The hash tag of
+  a key holds the prefix and the bucket. The `buckets` option sets the count, 64 by default and
+  1024 at most. The first Store that creates or appends records the count in Redis. A Store with
+  another count fails its creates, reads and describes with `STORE_UNAVAILABLE`, and its appends
+  wait. The same holds for each Store of the prefix while the key of the count holds a value that
+  isn't a count, until an operator sets it. The Redis user of a Producer needs `+set`, and of a
+  Reader `+get`.

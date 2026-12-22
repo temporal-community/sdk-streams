@@ -1,6 +1,14 @@
 use crate::error::{RedisStoreError, RedisStoreResult};
-use redis::{ConnectionAddr, ConnectionInfo, IntoConnectionInfo, RedisWrite, ToRedisArgs};
-use std::{fmt, num::NonZeroUsize, str::FromStr, time::Duration};
+use redis::{
+    ConnectionAddr, ConnectionInfo, FromRedisValue, IntoConnectionInfo, ParsingError, RedisWrite,
+    ToRedisArgs, ToSingleRedisArg, Value, from_redis_value,
+};
+use std::{
+    fmt,
+    num::{NonZeroU16, NonZeroUsize},
+    str::FromStr,
+    time::Duration,
+};
 
 /// Whether the Store refuses a write from an earlier attempt of a Producer once a later attempt of
 /// it has appended to the Stream.
@@ -146,8 +154,8 @@ impl TryFrom<String> for KeyPrefix {
                 "key_prefix must not be empty".to_string(),
             ));
         }
-        // A `{` would start the hash tag of a key early, and an ACL key pattern reads `*`, `?`,
-        // `[` and `\` as a glob.
+        // A `{` would start the hash tag of a key early, a `}` would end it early, and an ACL key
+        // pattern reads `*`, `?`, `[` and `\` as a glob.
         let allowed = |c: char| c.is_ascii_alphanumeric() || "-._~:".contains(c);
         if !prefix.chars().all(allowed) {
             return Err(RedisStoreError::Invalid(
@@ -163,6 +171,59 @@ impl FromStr for KeyPrefix {
 
     fn from_str(prefix: &str) -> RedisStoreResult<Self> {
         Self::try_from(prefix.to_string())
+    }
+}
+
+/// The count of buckets that the Streams of a key prefix are in, from 1 to 1024. A bucket is one
+/// Redis Cluster hash tag, so the Streams of a bucket share a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Buckets(NonZeroU16);
+
+const MAX_BUCKETS: u16 = 1024;
+
+const DEFAULT_BUCKETS: Buckets = match NonZeroU16::new(64) {
+    Some(count) => Buckets(count),
+    None => panic!("the default is above zero"),
+};
+
+impl Buckets {
+    /// Returns the count.
+    pub fn get(self) -> NonZeroU16 {
+        self.0
+    }
+}
+
+impl TryFrom<usize> for Buckets {
+    type Error = RedisStoreError;
+
+    fn try_from(count: usize) -> RedisStoreResult<Self> {
+        match u16::try_from(count).map(NonZeroU16::new) {
+            Ok(Some(count)) if count.get() <= MAX_BUCKETS => Ok(Self(count)),
+            _ => Err(RedisStoreError::Invalid(format!(
+                "buckets must be from 1 to {MAX_BUCKETS}, and it is {count}"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for Buckets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl ToRedisArgs for Buckets {
+    fn write_redis_args<W: ?Sized + RedisWrite>(&self, out: &mut W) {
+        self.0.get().write_redis_args(out);
+    }
+}
+
+impl ToSingleRedisArg for Buckets {}
+
+impl FromRedisValue for Buckets {
+    fn from_redis_value(value: Value) -> Result<Self, ParsingError> {
+        let count: usize = from_redis_value(value)?;
+        Self::try_from(count).map_err(|_| format!("{count} is outside 1 to {MAX_BUCKETS}").into())
     }
 }
 
@@ -210,6 +271,14 @@ pub struct RedisStoreOptions {
     /// The prefix of every key of the Store, `temporal-streams` by default. A key has no Temporal
     /// namespace, so a Stream id is unique in one Redis and key prefix.
     pub key_prefix: KeyPrefix,
+    /// The count of buckets that the Streams are in, 64 by default and 1024 at most. A bucket is
+    /// one Redis Cluster hash tag, so a higher count spreads the Streams over more shards. The
+    /// count is fixed for a key prefix. The first Store that creates or appends records it in
+    /// Redis. A Store with another count fails its creates, reads and describes with
+    /// `STORE_UNAVAILABLE`, and its appends wait.
+    /// A process that waits on every bucket needs a blocking call for each, and a later release
+    /// can raise the cap but not lower it.
+    pub buckets: Buckets,
     /// How long a Stream stays after its create or the last append that wrote a batch, 7 days by
     /// default and at least 1 ms. The Stream then expires. A Stream keeps the Retention of the
     /// Store that created it.
@@ -240,6 +309,7 @@ impl RedisStoreOptions {
         Self {
             servers,
             key_prefix: KeyPrefix::default(),
+            buckets: DEFAULT_BUCKETS,
             // A producer can stop without a final write, so retention can't depend on completion.
             retention: Duration::from_secs(7 * 24 * 60 * 60),
             fence: Fence::Off,
@@ -295,6 +365,7 @@ pub(crate) struct Wait {
 pub(crate) struct Settings {
     pub(crate) servers: RedisServers,
     pub(crate) key_prefix: KeyPrefix,
+    pub(crate) buckets: Buckets,
     pub(crate) retention: Millis,
     pub(crate) fence: Fence,
     pub(crate) resend_window: NonZeroUsize,
@@ -340,6 +411,7 @@ impl TryFrom<RedisStoreOptions> for Settings {
         Ok(Self {
             servers: options.servers,
             key_prefix: options.key_prefix,
+            buckets: options.buckets,
             retention: millis("retention", options.retention)?,
             fence: options.fence,
             resend_window: options.resend_window,
@@ -374,6 +446,23 @@ mod tests {
             debug.contains("a.example:6380") && debug.contains("b.example:6380"),
             "{debug}"
         );
+    }
+
+    #[test]
+    fn a_count_of_buckets_is_from_one_to_1024() {
+        let counts = [0, 1, 64, 1000, 1024, 1025, 16384, 65536, usize::MAX];
+        for count in counts {
+            let invalid = count == 0 || count > 1024;
+            let buckets = Buckets::try_from(count);
+            assert_eq!(buckets.is_err(), invalid, "{count}");
+            assert!(!invalid || matches!(buckets, Err(RedisStoreError::Invalid(_))));
+            // What a Store records in Redis reads back as the same count, or fails to read.
+            let recorded = Value::BulkString(count.to_string().into_bytes());
+            let read = Buckets::from_redis_value(recorded);
+            assert_eq!(read.ok(), buckets.ok(), "{count}");
+        }
+        let corrupt = Value::BulkString(b"x".to_vec());
+        assert!(Buckets::from_redis_value(corrupt).is_err());
     }
 
     #[test]

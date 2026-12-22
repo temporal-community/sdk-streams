@@ -216,6 +216,8 @@ async fn a_request_with_no_caller_left_ends_at_once_through_an_outage() {
         // A paused Redis holds each try until this timeout.
         options.response_timeout = Duration::from_millis(300);
         let store = runtime(options);
+        // A read gets the count of buckets before the outage, so each try below is a script.
+        store.read_records(&read("s", &[])).await.unwrap();
         let (start, end): (&[&str], &[&str]) = match outage {
             Outage::Full => (
                 &["CONFIG", "SET", "maxmemory", "1"],
