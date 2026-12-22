@@ -41,8 +41,8 @@ from temporalio_streams_redis import RedisStreamStore
 
 CONTEXT = StreamStoreCallContext()
 
-# The window of each Store. It's small, so the replaced attempts of a Workflow Producer pass its
-# edge. A Store keeps the batches of other Producers for longer than a seed runs.
+# The window of each Store. It's small, so the batches of the earlier attempts of a Workflow
+# Producer pass its edge. A Store keeps the batches of other Producers for longer than a seed runs.
 WINDOW = 3
 # The default resend time of both Stores, in seconds. The two Stores agree only while a seed runs
 # inside it, since the Redis Store keeps a batch for one to two resend times.
@@ -106,8 +106,7 @@ class Side:
         self.offsets[stream_id] = [record.offset for record in page.records]
 
     def _appended(self, stream_id: str, appended: AppendRecordsResponse) -> Any:
-        first = self.rank(stream_id, appended.first_offset)
-        return ("appended", first, self.rank(stream_id, appended.last_offset))
+        return ("appended", self.rank(stream_id, appended.last_offset))
 
     def _described(self, stream_id: str, described: DescribeStreamResponse) -> Any:
         return ("described", self.rank(stream_id, described.last_offset))

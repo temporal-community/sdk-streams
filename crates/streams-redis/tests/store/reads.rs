@@ -73,7 +73,7 @@ async fn a_waiting_read_wakes_on_an_append() {
     let read = spawn(waiting("s", &[], 60));
     until_blocked(&redis.url(), 1).await;
     let first = store.append_no_id(&append("s", &[b"a"])).await.unwrap();
-    assert_eq!(read.await.unwrap(), Ok(page(&first.first_offset, b"a")));
+    assert_eq!(read.await.unwrap(), Ok(page(&first.last_offset, b"a")));
 
     // An append that comes at any moment of a read wakes it, also before the read blocks.
     let mut after = first.last_offset;
@@ -83,7 +83,7 @@ async fn a_waiting_read_wakes_on_an_append() {
             tokio::task::yield_now().await;
         }
         let appended = store.append_no_id(&append("s", &[b"b"])).await.unwrap();
-        assert_eq!(read.await.unwrap(), Ok(page(&appended.first_offset, b"b")));
+        assert_eq!(read.await.unwrap(), Ok(page(&appended.last_offset, b"b")));
         after = appended.last_offset;
     }
 
@@ -144,10 +144,7 @@ async fn reads_over_the_connection_limit_still_get_their_records() {
     until_blocked(&redis.url(), 1).await;
     let appended = store.append_no_id(&append("s", &[b"a"])).await.unwrap();
     for reader in readers {
-        assert_eq!(
-            reader.await.unwrap(),
-            Ok(page(&appended.first_offset, b"a"))
-        );
+        assert_eq!(reader.await.unwrap(), Ok(page(&appended.last_offset, b"a")));
     }
 
     // A read that is dropped closes its connection, since its `XREAD` still blocks on the server.
@@ -159,7 +156,7 @@ async fn reads_over_the_connection_limit_still_get_their_records() {
     let read = spawn(waiting("s", &appended.last_offset, 60));
     until_blocked(&redis.url(), 1).await;
     let next = store.append_no_id(&append("s", &[b"b"])).await.unwrap();
-    assert_eq!(read.await.unwrap(), Ok(page(&next.first_offset, b"b")));
+    assert_eq!(read.await.unwrap(), Ok(page(&next.last_offset, b"b")));
 }
 
 #[tokio::test(flavor = "multi_thread")]

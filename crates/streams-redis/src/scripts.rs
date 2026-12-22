@@ -9,10 +9,10 @@ use crate::{
 };
 use prost::Message;
 use redis::{
-    Cmd, ErrorKind, FromRedisValue, ParsingError, RedisResult, RedisWrite, Script, ServerErrorKind,
-    ToRedisArgs, Value, aio::ConnectionLike, from_redis_value,
+    Cmd, ErrorKind, FromRedisValue, ParsingError, RedisError, RedisResult, RedisWrite, Script,
+    ServerErrorKind, ToRedisArgs, Value, aio::ConnectionLike, from_redis_value,
 };
-use std::{num::NonZeroUsize, sync::LazyLock, time::Duration};
+use std::{num::NonZeroUsize, slice, sync::LazyLock, time::Duration};
 
 const STATE: &str = include_str!("../lua/state.lua");
 const WRITE: &str = include_str!("../lua/write.lua");
@@ -66,10 +66,10 @@ impl ScriptCall {
     // `NOSCRIPT` means nothing ran, so loading and retrying cannot duplicate a write.
     // The caller decodes the result to distinguish corrupt data from protocol failures.
     pub(crate) async fn run(&self, conn: &mut impl ConnectionLike) -> RedisResult<Value> {
-        match self.cmd.query_async(conn).await {
+        match whole(conn.req_packed_command(&self.cmd).await?) {
             Err(error) if error.kind() == ErrorKind::Server(ServerErrorKind::NoScript) => {
                 self.script.load_async(conn).await?;
-                self.cmd.query_async(conn).await
+                whole(conn.req_packed_command(&self.cmd).await?)
             }
             result => result,
         }
@@ -94,10 +94,17 @@ impl ScriptCall {
             answers = pipe.query_async(conn).await?;
         }
         let (answer, acknowledged) = answers;
-        Ok((
-            answer.extract_error()?,
-            from_redis_value(acknowledged.extract_error()?)?,
-        ))
+        let answer = whole(answer)?;
+        Ok((answer, from_redis_value(whole(acknowledged)?)?))
+    }
+}
+
+// The answer of an append has the refusal of each call as an item. Only an error in place of the
+// whole answer is an error of the script.
+fn whole(answer: Value) -> RedisResult<Value> {
+    match answer {
+        Value::ServerError(error) => Err(error.into()),
+        answer => Ok(answer),
     }
 }
 
@@ -159,35 +166,76 @@ impl ToRedisArgs for CreateArgs {
     }
 }
 
-pub(crate) struct AppendArgs<'a> {
-    pub(crate) field: &'a [u8],
+/// The hashes of a Producer that remember its request keys.
+pub(crate) enum Hashes {
+    /// The one hash of a Workflow Producer, for every attempt.
+    Requests(String),
+    /// The two hashes of the resend time of any other Producer.
+    Recent([String; 2]),
+}
+
+impl Hashes {
+    pub(crate) fn keys(&self) -> &[String] {
+        match self {
+            Hashes::Requests(key) => slice::from_ref(key),
+            Hashes::Recent(keys) => keys,
+        }
+    }
+}
+
+/// One call of an append, as the script takes it. The Store builds it when the caller calls, so
+/// each try of the call has the same request key.
+pub(crate) struct Batch {
+    pub(crate) field: Vec<u8>,
     pub(crate) attempt: AttemptKey,
     pub(crate) request: RequestKey,
+    pub(crate) producer: Vec<u8>,
+    pub(crate) period_offset: u64,
+    pub(crate) hashes: Hashes,
+    pub(crate) bodies: Vec<Vec<u8>>,
+}
+
+impl Batch {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bodies.iter().map(Vec::len).sum()
+    }
+}
+
+impl ToRedisArgs for Batch {
+    fn write_redis_args<W: ?Sized + RedisWrite>(&self, out: &mut W) {
+        out.write_arg(&self.field);
+        out.write_arg(&self.attempt);
+        out.write_arg(&self.request);
+        out.write_arg(&self.producer);
+        self.period_offset.write_redis_args(out);
+        self.hashes.keys().len().write_redis_args(out);
+        self.bodies.len().write_redis_args(out);
+        self.bodies.write_redis_args(out);
+    }
+}
+
+/// The calls of one append request, in the order of the calls.
+pub(crate) struct AppendArgs<'a> {
     pub(crate) fence: Fence,
     pub(crate) window: NonZeroUsize,
     pub(crate) resend_time: Millis,
-    pub(crate) period_offset: u64,
-    pub(crate) then: AfterWrite,
-    pub(crate) producer: &'a Producer,
-    pub(crate) bodies: Vec<Vec<u8>>,
+    pub(crate) try_number: u64,
+    pub(crate) batches: Vec<&'a Batch>,
 }
 
 impl ToRedisArgs for AppendArgs<'_> {
     fn write_redis_args<W: ?Sized + RedisWrite>(&self, out: &mut W) {
-        out.write_arg(self.field);
-        out.write_arg(&self.attempt);
-        out.write_arg(&self.request);
         self.fence.write_redis_args(out);
-        // A Lua number holds `window * 40` exactly only up to 2^53, so a window above `u32::MAX`
+        // A Lua number holds `window * 32` exactly only up to 2^53, so a window above `u32::MAX`
         // counts as that. A value of Redis holds 512 MB, so no Producer has that many batches.
         u32::try_from(self.window.get())
             .unwrap_or(u32::MAX)
             .write_redis_args(out);
-        self.then.write_redis_args(out);
-        out.write_arg(&self.producer.encode_to_vec());
         self.resend_time.write_redis_args(out);
-        self.period_offset.write_redis_args(out);
-        self.bodies.write_redis_args(out);
+        self.try_number.write_redis_args(out);
+        for batch in &self.batches {
+            batch.write_redis_args(out);
+        }
     }
 }
 
@@ -222,19 +270,23 @@ impl FromRedisValue for Created {
     }
 }
 
-pub(crate) struct Appended {
-    pub(crate) first: EntryId,
-    pub(crate) last: EntryId,
+/// The answer of the append script for one call.
+pub(crate) enum Appended {
+    /// The id of the last Record of the batch, which this try or an earlier one wrote.
+    Last(EntryId),
+    /// The refusal of this call. The calls after it still ran.
+    Refused(RedisError),
 }
 
 impl FromRedisValue for Appended {
     fn from_redis_value(value: Value) -> Result<Self, ParsingError> {
-        let (ms, first_seq, last_seq) = from_redis_value(value)?;
-        let id = |seq| EntryId { ms, seq };
-        Ok(Self {
-            first: id(first_seq),
-            last: id(last_seq),
-        })
+        match value {
+            Value::ServerError(error) => Ok(Self::Refused(error.into())),
+            value => {
+                let (ms, seq) = from_redis_value(value)?;
+                Ok(Self::Last(EntryId { ms, seq }))
+            }
+        }
     }
 }
 

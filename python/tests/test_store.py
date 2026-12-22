@@ -73,7 +73,6 @@ async def test_the_four_calls_cross_the_boundary(redis: Redis):
         stream_id="s", producer=activity(1), records=[body(b"a"), body(b"b")]
     )
     appended = await store.append_records(batch, request_id="append-1", context=CONTEXT)
-    assert appended.first_offset < appended.last_offset
     # A resend has the answer of the first write, which shows that the request id crossed.
     assert (
         await store.append_records(batch, request_id="append-1", context=CONTEXT)
@@ -83,10 +82,15 @@ async def test_the_four_calls_cross_the_boundary(redis: Redis):
     page = await store.read_records(
         ReadRecordsRequest(stream_id="s", max_records=1), context=CONTEXT
     )
-    first = StreamRecord(
-        producer=activity(1), body=body(b"a").body, offset=appended.first_offset
+    [first] = page.records
+    assert first.offset < appended.last_offset
+    assert page == ReadRecordsResponse(
+        records=[
+            StreamRecord(
+                producer=activity(1), body=body(b"a").body, offset=first.offset
+            )
+        ]
     )
-    assert page == ReadRecordsResponse(records=[first])
     described = await store.describe_stream(
         DescribeStreamRequest(stream_id="s"), context=CONTEXT
     )
@@ -98,6 +102,64 @@ async def test_the_four_calls_cross_the_boundary(redis: Redis):
         producer=activity(1), body=body(b"b").body, offset=appended.last_offset
     )
     assert rest == ReadRecordsResponse(records=[second])
+
+
+async def test_appends_awaited_in_any_order_keep_the_order_of_the_calls(redis: Redis):
+    store = new_store(redis)
+    await store.create_stream(
+        CreateStreamRequest(stream_id="s"), request_id="", context=CONTEXT
+    )
+    calls = [
+        store.append_records(
+            AppendRecordsRequest(stream_id="s", producer=CLIENT, records=[body(data)]),
+            request_id="",
+            context=CONTEXT,
+        )
+        for data in (b"a", b"b", b"c")
+    ]
+    for call in reversed(calls):
+        await call
+    page = await store.read_records(ReadRecordsRequest(stream_id="s"), context=CONTEXT)
+    assert [record.body.data for record in page.records] == [b"a", b"b", b"c"]
+
+
+async def test_appends_cancelled_newest_first_leave_no_gap(redis: Redis):
+    # Core cancels appends newest first, one callback each, while the Store writes the oldest.
+    # A drop out of order leaves a gap in only some rounds, so it runs 40.
+    store = new_store(redis)
+    loop = asyncio.get_running_loop()
+    for run in range(40):
+        stream_id = f"s{run}"
+        await store.create_stream(
+            CreateStreamRequest(stream_id=stream_id), request_id="", context=CONTEXT
+        )
+        calls = [
+            asyncio.create_task(
+                store.append_records(
+                    AppendRecordsRequest(
+                        stream_id=stream_id, producer=CLIENT, records=[body(b"%d" % at)]
+                    ),
+                    request_id="",
+                    context=CONTEXT,
+                )
+            )
+            for at in range(300)
+        ]
+        await calls[50]
+        for call in reversed(calls):
+            loop.call_soon(call.cancel)
+        await asyncio.gather(*calls, return_exceptions=True)
+        # No try of a cancelled append writes after this one.
+        end = AppendRecordsRequest(
+            stream_id=stream_id, producer=CLIENT, records=[body(b"end")]
+        )
+        await store.append_records(end, request_id="", context=CONTEXT)
+        page = await store.read_records(
+            ReadRecordsRequest(stream_id=stream_id), context=CONTEXT
+        )
+        *written, last = [record.body.data for record in page.records]
+        assert last == b"end"
+        assert written == [b"%d" % at for at in range(len(written))]
 
 
 async def test_a_refusal_keeps_its_reason(redis: Redis):

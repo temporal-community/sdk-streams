@@ -32,6 +32,17 @@ The runtime takes the limits of a batch, which are settings of the Stream config
 calls the Store. The Store has none. The crate exports the trait, the runtime, their errors and the
 protos, so you don't need another crate.
 
+The Store takes an append at the call, not at the first poll of its future, so call it inside a
+Tokio runtime. The task that sends the appends of a Stream runs on the runtime of the call that
+started it. If that runtime stops, the appends that wait for the task fail with `STORE_UNAVAILABLE`.
+The Store writes the appends to one Stream in the order of the calls, and sends the appends that
+wait in one request. Through an outage it sends an append again with the same request key, so the
+future stays pending until Redis answers. Each try sends only the appends whose futures are still
+there, and a request with none left ends immediately. So a dropped append is written only when a try
+that held it ran. A try counts as sent once the Store hands it to the Redis client. Redis refuses a
+try that lands after a later try of the same Store. See
+[Appends](crates/streams-redis/docs/redis.md#appends).
+
 | Option | Default | Use |
 |---|---|---|
 | `servers` | | One server, or some nodes of a Redis Cluster, each from its URL |
@@ -48,10 +59,11 @@ TLS and verifies the server against the root certificates of the system. A priva
 through the `SSL_CERT_FILE` variable, and the Store can't send a client certificate.
 
 Counts must be positive. `retention` and `wait.timeout` must be at least 1 ms.
-`response_timeout` must be positive. A Stream keeps its original retention.
-Besides the `resend_window`, the Store remembers every request id of the latest attempt of a
-Workflow Producer. It remembers each request id of any other Producer for at least its resend
-time, twice `response_timeout`.
+`response_timeout` must be positive, and more than 100 ms above `wait.timeout`. A Stream keeps
+its original retention.
+Besides the `resend_window`, the Store remembers every request id of each attempt of a Workflow
+Producer, or only of its latest attempt with `fence`. It remembers each request id of any other
+Producer for at least its resend time, twice `response_timeout`.
 See the [operator guide](crates/streams-redis/docs/redis.md) for access, persistence and storage.
 
 A Workflow that reads a Stream reads the same Records again each time it replays, also after a

@@ -9,7 +9,8 @@ pub enum Fence {
     /// The Store accepts the write. Every Record has its Producer and attempt, so a reader can
     /// still tell the attempts apart.
     Off,
-    /// The Store refuses the write with `FENCED`.
+    /// The Store refuses the write with `FENCED`. It forgets the request ids of the earlier
+    /// attempts of a Workflow Producer, since it refuses their new batches anyway.
     On,
 }
 
@@ -171,9 +172,9 @@ impl FromStr for KeyPrefix {
 pub struct WaitForReplicas {
     /// The number of replicas that must have a write before its call succeeds.
     pub replicas: NonZeroUsize,
-    /// How long a write waits for them, at least 1 ms. Keep it well below the `response_timeout`
-    /// of the Store, or a write that waits this long fails as a call with no response. Redis
-    /// ends a wait at its next timer tick, which can be 100 ms after this time.
+    /// How long a write waits for them, at least 1 ms and more than 100 ms below the
+    /// `response_timeout` of the Store. Redis ends a wait at its next timer tick, which can be
+    /// 100 ms after this time.
     pub timeout: Duration,
 }
 
@@ -191,6 +192,9 @@ const DEFAULT_RESEND_WINDOW: NonZeroUsize = match NonZeroUsize::new(16) {
     Some(window) => window,
     None => panic!("the default is above zero"),
 };
+
+// Redis ends a `WAIT` at its next timer tick, so up to this much after its timeout.
+const WAIT_TICK: Duration = Duration::from_millis(100);
 
 const DEFAULT_BLOCKING_CONNECTIONS: NonZeroUsize = match NonZeroUsize::new(256) {
     Some(count) => count,
@@ -214,8 +218,8 @@ pub struct RedisStoreOptions {
     pub fence: Fence,
     /// The number of batches of each Producer of a Stream whose request id the Store remembers,
     /// 16 by default. An append of the same attempt with a remembered request id is a resend. The
-    /// Store also remembers every batch of the latest attempt of a Workflow Producer, and each
-    /// batch of another Producer for at least its resend time.
+    /// Store also remembers every batch of each attempt of a Workflow Producer, or of its latest
+    /// attempt with [`Fence::On`], and each batch of another Producer for at least its resend time.
     pub resend_window: NonZeroUsize,
     /// How long a call waits for Redis to respond, with all its tries, 5 seconds by default and
     /// more than zero. The resend time is twice as long.
@@ -261,6 +265,7 @@ impl Millis {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct BelowOneMs;
 
 impl TryFrom<Duration> for Millis {
@@ -315,6 +320,13 @@ impl TryFrom<RedisStoreOptions> for Settings {
         }
         // `WAIT` with a timeout of zero waits with no end.
         let wait = options.wait.map(|wait| {
+            // A write would then time out before its answer, so the Store sends it again forever.
+            if wait.timeout.saturating_add(WAIT_TICK) >= options.response_timeout {
+                return Err(RedisStoreError::Invalid(
+                    "The timeout of wait must be more than 100 ms below response_timeout"
+                        .to_string(),
+                ));
+            }
             let timeout = millis("The timeout of wait", wait.timeout)?;
             Ok::<_, RedisStoreError>(Wait {
                 replicas: wait.replicas,
@@ -362,5 +374,20 @@ mod tests {
             debug.contains("a.example:6380") && debug.contains("b.example:6380"),
             "{debug}"
         );
+    }
+
+    #[test]
+    fn a_wait_for_replicas_ends_before_the_response_timeout() {
+        let server = RedisServers::Standalone("redis://127.0.0.1".parse().unwrap());
+        let mut options = RedisStoreOptions::new(server);
+        let mut wait = WaitForReplicas::new(NonZeroUsize::MIN);
+        let latest = options.response_timeout - WAIT_TICK;
+        for (timeout, valid) in [(latest - Duration::from_millis(1), true), (latest, false)] {
+            wait.timeout = timeout;
+            options.wait = Some(wait);
+            let settings = Settings::try_from(options.clone());
+            assert_eq!(settings.is_ok(), valid, "{timeout:?}");
+            assert!(valid || matches!(settings, Err(RedisStoreError::Invalid(_))));
+        }
     }
 }

@@ -34,8 +34,12 @@ impl StreamKeys {
         format!("{}:producers", self.base)
     }
 
-    pub(crate) fn latest(&self, producer: &ProducerDigest) -> String {
-        format!("{}:latest:{producer}", self.base)
+    pub(crate) fn tries(&self, store: u128) -> String {
+        format!("{}:tries:{store:032x}", self.base)
+    }
+
+    pub(crate) fn requests(&self, producer: &ProducerDigest) -> String {
+        format!("{}:requests:{producer}", self.base)
     }
 
     pub(crate) fn recent(&self, producer: &ProducerDigest) -> [String; 2] {

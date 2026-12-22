@@ -3,15 +3,17 @@
 use crate::{
     cluster::slot_of,
     faults::after_outage,
+    order::{by, records},
     reads::until_blocked_in,
     support::{
-        Cluster, MADE, NoRequestId, Redis, append, create, keys, read, reason, runtime, standalone,
+        Cluster, MADE, NoRequestId, Proxy, Redis, append, client, create, keys, read, runtime,
+        standalone,
     },
 };
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use temporalio_streams_redis::{
     AnyReason, RedisStoreOptions, StreamError, StreamRuntime, WaitForReplicas,
-    proto::{CreateStreamRequest, CreateStreamResponse, StreamErrorReason, StreamIdConflictPolicy},
+    proto::{CreateStreamRequest, CreateStreamResponse, StreamIdConflictPolicy},
 };
 
 /// Returns a Store whose writes wait for one replica, for up to `timeout`.
@@ -43,18 +45,23 @@ async fn a_write_waits_for_its_replicas() {
     let redis = Redis::start(&[]);
     let replica = redis.start_replica();
     let plain = runtime(standalone(redis.url()));
+    let proxy = Proxy::start(redis.port).await;
     // Each Store has its own connections. A `WAIT` covers the last write of its connection, so
     // a call on the connection of an earlier write would wait for that write anyway.
     let short = Duration::from_millis(100);
-    let [first, second, third, fourth] = [(); 4].map(|()| waits(standalone(redis.url()), short));
+    let first = waits(standalone(proxy.url()), short);
+    let [third, fourth] = [(); 2].map(|()| waits(standalone(redis.url()), short));
     first.create_no_id(&create("s")).await.unwrap();
     first.append_no_id(&append("s", &[b"a"])).await.unwrap();
 
     replica.pause();
+    // The Store sends the append again until its replica has it. The first reply is lost, so the
+    // second try finds its write done on a new connection, and a third try shows that it waited.
     let (batch, batch_id) = (append("s", &[b"b"]), "append-1");
-    assert_not_replicated(first.append_records(&batch, batch_id).await);
-    // A call that finds its write done answers only once the replicas have that write.
-    assert_not_replicated(second.append_records(&batch, batch_id).await);
+    let tries = proxy.scripts();
+    proxy.lose_next_reply();
+    let appended = first.append_records(&batch, batch_id);
+    proxy.until_scripts(tries + 3).await;
     let (other, other_id) = (create("other"), "create-1");
     plain.create_stream(&other, other_id).await.unwrap();
     assert_not_replicated(third.create_stream(&other, other_id).await);
@@ -65,9 +72,7 @@ async fn a_write_waits_for_its_replicas() {
     assert_not_replicated(fourth.create_no_id(&found).await);
 
     replica.resume();
-    let appended = after_outage(|| second.append_records(&batch, batch_id))
-        .await
-        .unwrap();
+    let appended = appended.await.unwrap();
     let created = after_outage(|| third.create_stream(&other, other_id)).await;
     assert_eq!(created, Ok(MADE));
     let found = after_outage(|| fourth.create_no_id(&found)).await;
@@ -88,11 +93,15 @@ async fn writes_wait_for_their_replicas_at_the_same_time() {
     let redis = Redis::start(&[]);
     let replica = redis.start_replica();
     let store = Arc::new(waits(standalone(redis.url()), Duration::from_secs(60)));
-    store.create_no_id(&create("s")).await.unwrap();
+    let streams = ["a", "b", "c", "d"];
+    for stream_id in streams {
+        store.create_no_id(&create(stream_id)).await.unwrap();
+    }
     replica.pause();
-    let writes = [b"a", b"b", b"c", b"d"].map(|data| {
+    // The Store sends the writes of one Stream one after the other, so these are of four Streams.
+    let writes = streams.map(|stream_id| {
         let store = store.clone();
-        tokio::spawn(async move { store.append_no_id(&append("s", &[data])).await })
+        tokio::spawn(async move { store.append_no_id(&append(stream_id, &[b"x"])).await })
     });
     // Writes on one connection would block in `WAIT` one after the other.
     until_blocked_in(&redis.url(), "wait", 4).await;
@@ -110,29 +119,110 @@ async fn a_write_that_waits_gets_a_usable_connection() {
     let store = Arc::new(waits(standalone(redis.url()), Duration::from_secs(60)));
     store.create_no_id(&create("s")).await.unwrap();
     // The server closes the connection of the create, which is idle in the pool, as its idle
-    // timeout does. The Store sends no write a second time, so the next write is an outage.
+    // timeout does.
     let mut kill = redis::cmd("CLIENT");
     kill.arg("KILL").arg("TYPE").arg("normal");
     let _: i64 = kill.query_async(&mut redis.admin().await).await.unwrap();
-    let (batch, batch_id) = (append("s", &[b"a"]), "append-1");
-    let unavailable = StreamErrorReason::StoreUnavailable;
-    assert_eq!(
-        reason(store.append_records(&batch, batch_id).await),
-        unavailable
-    );
-    // The retry of the caller runs on a new connection.
-    store.append_records(&batch, batch_id).await.unwrap();
+    store.append_no_id(&append("s", &[b"a"])).await.unwrap();
 
-    // A write that is dropped closes its connection, since its `WAIT` still blocks on the
+    // A create that is dropped closes its connection, since its `WAIT` still blocks on the
     // server. So the next write doesn't wait behind it.
     replica.pause();
     let dropped = store.clone();
-    let dropped = tokio::spawn(async move { dropped.append_no_id(&append("s", &[b"b"])).await });
+    let dropped = tokio::spawn(async move { dropped.create_no_id(&create("t")).await });
     until_blocked_in(&redis.url(), "wait", 1).await;
     dropped.abort();
     until_blocked_in(&redis.url(), "wait", 0).await;
     replica.resume();
     store.append_no_id(&append("s", &[b"c"])).await.unwrap();
+}
+
+// The sender of `s` takes `a` and `b` from the queue, then waits for the one connection, which
+// the append to `s2` holds.
+#[tokio::test]
+#[ignore = "needs Redis"]
+async fn a_call_dropped_while_its_request_waits_for_a_connection_is_not_written() {
+    let redis = Redis::start(&[]);
+    let _replica = redis.start_replica();
+    let proxy = Proxy::start(redis.port).await;
+    let mut options = standalone(proxy.url());
+    options.max_blocking_connections = NonZeroUsize::MIN;
+    let store = waits(options, Duration::from_secs(60));
+    for stream_id in ["s", "s2"] {
+        store.create_no_id(&create(stream_id)).await.unwrap();
+    }
+    store.append_no_id(&append("s", &[b"warm"])).await.unwrap();
+    let held = proxy.scripts();
+    proxy.pass(held);
+    let calls = [b"x", b"a", b"b"].map(|data| by(client("c"), data));
+    let first = store.append_records(&calls[0], "");
+    proxy.until_scripts(held + 1).await;
+    let [kept, dropped] = [1, 2].map(|at| store.append_records(&calls[at], ""));
+    let other = append("s2", &[b"y"]);
+    let other = store.append_records(&other, "");
+    proxy.pass(held + 1);
+    first.await.unwrap();
+    drop(dropped);
+    proxy.pass(usize::MAX);
+    kept.await.unwrap();
+    other.await.unwrap();
+    let data: Vec<_> = records(&store, "s").await;
+    let data: Vec<_> = data.iter().map(|(data, _)| data.as_slice()).collect();
+    assert_eq!(data, [&b"warm"[..], b"x", b"a"]);
+}
+
+// Each try connects once while Redis is down. The Store's shared connection connects once more.
+#[tokio::test]
+#[ignore = "needs Redis"]
+async fn a_request_ends_once_its_callers_are_gone_while_redis_is_down() {
+    let redis = Redis::start(&[]);
+    let _replica = redis.start_replica();
+    let proxy = Proxy::start(redis.port).await;
+    let store = waits(standalone(proxy.url()), Duration::from_millis(100));
+    store.create_no_id(&create("s")).await.unwrap();
+    store.append_no_id(&append("s", &[b"warm"])).await.unwrap();
+    proxy.down();
+    let calls = [b"a", b"b", b"c"].map(|data| by(client("c"), data));
+    let dropped = store.append_records(&calls[0], "");
+    proxy.until_refused(2).await;
+    drop(dropped);
+    let next = store.append_records(&calls[1], "");
+    // Of three tries, two start after the drop, so the request of `b` has started.
+    proxy.until_refused(proxy.refused() + 3).await;
+    let last = store.append_records(&calls[2], "");
+    let tries = proxy.scripts();
+    proxy.up();
+    next.await.unwrap();
+    last.await.unwrap();
+    assert_eq!(proxy.scripts(), tries + 2);
+}
+
+#[tokio::test]
+#[ignore = "needs Redis"]
+async fn a_request_whose_callers_are_gone_is_not_sent_again_for_its_replicas() {
+    let redis = Redis::start(&[]);
+    let replica = redis.start_replica();
+    let proxy = Proxy::start(redis.port).await;
+    let store = waits(standalone(proxy.url()), Duration::from_millis(100));
+    store.create_no_id(&create("s")).await.unwrap();
+    store.append_no_id(&append("s", &[b"warm"])).await.unwrap();
+    replica.pause();
+    // The first try writes the call, and its resend waits at the proxy.
+    let tries = proxy.scripts();
+    proxy.pass(tries + 1);
+    let calls = [&b"gone-call"[..], b"later-call"].map(|data| by(client("c"), data));
+    let gone = store.append_records(&calls[0], "");
+    proxy.until_scripts(tries + 2).await;
+    drop(gone);
+    let later = store.append_records(&calls[1], "");
+    proxy.pass(tries + 2);
+    proxy.until_scripts(tries + 3).await;
+    let next = proxy.last_script();
+    let has = |data: &[u8]| next.windows(data.len()).any(|bytes| bytes == data);
+    assert!(has(b"later-call") && !has(b"gone-call"));
+    replica.resume();
+    proxy.pass(usize::MAX);
+    later.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

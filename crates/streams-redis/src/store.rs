@@ -2,11 +2,12 @@
 
 use crate::{
     AppendError, CreateError, DescribeError, ReadError, RedisStoreOptions, StreamStore,
-    conn::Connections,
+    appends::Queues,
+    conn::{Connections, WriteAndWait},
     error::{RedisStoreError, RedisStoreResult},
     keys::{ProducerDigest, StreamKeys},
     offset::EntryId,
-    options::Settings,
+    options::{Settings, Wait},
     producer::{producer_keys, request_key},
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
@@ -14,14 +15,13 @@ use crate::{
         ReadRecordsResponse, StreamIdConflictPolicy, StreamRecord, producer::Kind,
     },
     scripts::{
-        self, AppendArgs, Appended, CreateArgs, Created, Existing, NoArgs, Page, ReadArgs,
-        ScriptCall,
+        self, Batch, CreateArgs, Created, Existing, Hashes, NoArgs, Page, ReadArgs, ScriptCall,
     },
 };
 use futures_util::future::BoxFuture;
 use prost::Message;
 use redis::FromRedisValue;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::{sync::OnceCell, time::Instant};
 
 const PAGE_RECORDS: usize = 1000;
@@ -37,24 +37,29 @@ const PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Wrap it in [`StreamRuntime`](crate::StreamRuntime), which checks each request.
 /// Batch limits come from the calling SDK configuration.
 pub struct RedisStore {
-    settings: Settings,
+    link: Arc<Link>,
+    appends: Arc<Queues>,
+}
+
+/// The settings of a Store and its connections, which the senders of its appends share.
+pub(crate) struct Link {
+    pub(crate) settings: Settings,
     conns: OnceCell<Connections>,
 }
 
 impl RedisStore {
-    /// Creates a Store. It fails for a `response_timeout` of zero, and for another time of the
-    /// options below 1 ms. The Store connects at its first call, so creating it needs no server.
+    /// Creates a Store. It fails for a `response_timeout` of zero, for another time of the options
+    /// below 1 ms, and for a wait for replicas whose timeout isn't more than 100 ms below the
+    /// `response_timeout`. The Store connects at its first call, so creating it needs no server.
     pub fn new(options: RedisStoreOptions) -> Result<Self, RedisStoreError> {
-        Ok(Self {
+        let link = Link {
             settings: options.try_into()?,
             conns: OnceCell::new(),
+        };
+        Ok(Self {
+            link: Arc::new(link),
+            appends: Arc::default(),
         })
-    }
-
-    // A failed connection must not prevent later calls from connecting.
-    async fn conns(&self) -> RedisStoreResult<&Connections> {
-        let open = || Connections::open(&self.settings);
-        Ok(self.conns.get_or_try_init(open).await?)
     }
 
     fn keys(&self, stream_id: &str) -> RedisStoreResult<StreamKeys> {
@@ -64,28 +69,7 @@ impl RedisStore {
                 "The request has no stream_id".to_string(),
             ));
         }
-        Ok(StreamKeys::new(&self.settings.key_prefix, stream_id))
-    }
-
-    async fn run<T: FromRedisValue>(&self, call: &ScriptCall) -> RedisStoreResult<T> {
-        let mut conn = self.conns().await?.shared();
-        Ok(T::from_redis_value(call.run(&mut conn).await?)?)
-    }
-
-    async fn write<T: FromRedisValue>(&self, call: &ScriptCall) -> RedisStoreResult<T> {
-        let Some(wait) = self.settings.wait else {
-            return self.run(call).await;
-        };
-        let (answer, acknowledged) = self.conns().await?.write_and_wait(call, wait).await?;
-        if acknowledged < wait.replicas.get() {
-            return Err(RedisStoreError::Unavailable(format!(
-                "{acknowledged} of {} replicas have the write after {} ms. A failover can lose \
-                 it, and a retry with its request id doesn't write it again",
-                wait.replicas,
-                wait.timeout.get()
-            )));
-        }
-        Ok(answer)
+        Ok(StreamKeys::new(&self.link.settings.key_prefix, stream_id))
     }
 
     async fn create(
@@ -105,23 +89,27 @@ impl RedisStore {
         };
         let args = CreateArgs {
             request: request_key(b"", request_id),
-            retention: self.settings.retention,
+            retention: self.link.settings.retention,
             existing,
-            then: self.settings.wait.into(),
+            then: self.link.settings.wait.into(),
         };
         let keys = self.keys(&request.stream_id)?;
         let call = ScriptCall::write(&scripts::CREATE, &[keys.meta()], args);
-        let created = self.write(&call).await?;
+        let created = self.link.write(&call).await?;
         Ok(CreateStreamResponse {
             created: matches!(created, Created::Made),
         })
     }
 
-    async fn append(
-        &self,
-        request: &AppendRecordsRequest,
-        request_id: &str,
-    ) -> Result<AppendRecordsResponse, AppendError> {
+    // The request key comes from the call, so every try of the call has the same one.
+    fn batch(&self, request: &AppendRecordsRequest, request_id: &str) -> RedisStoreResult<Batch> {
+        // The script reads the Records of each call by their count, so a call with none would
+        // take the arguments of the next call of its request.
+        if request.records.is_empty() {
+            return Err(RedisStoreError::Invalid(
+                "The batch has no Record".to_string(),
+            ));
+        }
         let producer = request.producer.as_ref().unwrap_or(&NO_PRODUCER);
         let (field, attempt, kind) = producer_keys(producer)?;
         let digest = ProducerDigest::from(field.as_slice());
@@ -131,36 +119,26 @@ impl RedisStore {
             })?;
             Ok::<_, RedisStoreError>(body.encode_to_vec())
         });
-        let args = AppendArgs {
-            field: &field,
-            attempt,
-            request: request_key(&attempt, request_id),
-            fence: self.settings.fence,
-            window: self.settings.resend_window,
-            resend_time: self.settings.resend_time,
-            period_offset: digest.offset(self.settings.resend_time),
-            then: self.settings.wait.into(),
-            producer,
-            bodies: bodies.collect::<Result<_, _>>()?,
-        };
         let stream = self.keys(&request.stream_id)?;
-        let mut keys = vec![stream.meta(), stream.log(), stream.producers()];
-        match kind {
-            // After one Worker replaced another, Core can send any append of the latest attempt
-            // of a Workflow Task again, so its hash keeps every batch of that attempt.
-            Kind::Workflow(_) => keys.push(stream.latest(&digest)),
+        let hashes = match kind {
+            // After one Worker replaced another, Core can send any append of a Workflow Task again,
+            // so its hash keeps the request keys of every attempt.
+            Kind::Workflow(_) => Hashes::Requests(stream.requests(&digest)),
             // A client or an Activity can have many appends in flight, and the window can lose
             // the first ones before the retries of the Store end.
             Kind::LocalActivity(_)
             | Kind::WorkflowActivity(_)
             | Kind::StandaloneActivity(_)
-            | Kind::Client(_) => keys.extend(stream.recent(&digest)),
-        }
-        let call = ScriptCall::write(&scripts::APPEND, &keys, args);
-        let appended: Appended = self.write(&call).await?;
-        Ok(AppendRecordsResponse {
-            first_offset: appended.first.offset(),
-            last_offset: appended.last.offset(),
+            | Kind::Client(_) => Hashes::Recent(stream.recent(&digest)),
+        };
+        Ok(Batch {
+            request: request_key(&attempt, request_id),
+            period_offset: digest.offset(self.link.settings.resend_time),
+            producer: producer.encode_to_vec(),
+            bodies: bodies.collect::<Result<_, _>>()?,
+            field,
+            attempt,
+            hashes,
         })
     }
 
@@ -193,7 +171,7 @@ impl RedisStore {
         };
         let call = ScriptCall::read(&scripts::READ, &[keys.meta(), keys.log()], args);
         loop {
-            let answer: Page = self.run(&call).await?;
+            let answer: Page = self.link.run(&call).await?;
             let expires_in = answer.expires_in;
             let page = page(answer, max_bytes);
             let late = deadline.is_some_and(|deadline| deadline <= Instant::now());
@@ -206,7 +184,7 @@ impl RedisStore {
                 (Some(deadline), Some(expiry)) => Some(deadline.min(expiry)),
                 (deadline, expiry) => deadline.or(expiry),
             };
-            let conns = self.conns().await?;
+            let conns = self.link.conns().await?;
             conns.wait_for_entry(&keys, after, until).await?;
         }
     }
@@ -217,11 +195,47 @@ impl RedisStore {
     ) -> Result<DescribeStreamResponse, DescribeError> {
         let keys = self.keys(&request.stream_id)?;
         let call = ScriptCall::read(&scripts::DESCRIBE, &[keys.meta()], NoArgs);
-        let newest: EntryId = self.run(&call).await?;
+        let newest: EntryId = self.link.run(&call).await?;
         Ok(DescribeStreamResponse {
             last_offset: newest.offset(),
         })
     }
+}
+
+impl Link {
+    // A failed connection must not prevent later calls from connecting.
+    pub(crate) async fn conns(&self) -> RedisStoreResult<&Connections> {
+        let open = || Connections::open(&self.settings);
+        Ok(self.conns.get_or_try_init(open).await?)
+    }
+
+    async fn run<T: FromRedisValue>(&self, call: &ScriptCall) -> RedisStoreResult<T> {
+        let mut conn = self.conns().await?.shared();
+        Ok(T::from_redis_value(call.run(&mut conn).await?)?)
+    }
+
+    pub(crate) async fn write<T: FromRedisValue>(&self, call: &ScriptCall) -> RedisStoreResult<T> {
+        let Some(wait) = self.settings.wait else {
+            return self.run(call).await;
+        };
+        let write = WriteAndWait { call, wait };
+        let (answer, acknowledged) = self.conns().await?.write_and_wait(&write).await?;
+        let answer = T::from_redis_value(answer)?;
+        replicated(wait, acknowledged)?;
+        Ok(answer)
+    }
+}
+
+pub(crate) fn replicated(wait: Wait, acknowledged: usize) -> RedisStoreResult<()> {
+    if acknowledged < wait.replicas.get() {
+        return Err(RedisStoreError::Unavailable(format!(
+            "{acknowledged} of {} replicas have the write after {} ms. A failover can lose it, \
+             and a retry with its request id doesn't write it again",
+            wait.replicas,
+            wait.timeout.get()
+        )));
+    }
+    Ok(())
 }
 
 // Lua cannot measure encoded Records. Apply the exact byte limit after restoring each Producer.
@@ -254,12 +268,24 @@ impl StreamStore for RedisStore {
         Box::pin(self.create(request, request_id))
     }
 
+    // The call takes its place in the queue of its Stream before it returns, so the Store writes
+    // the calls in their order.
     fn append_records<'a>(
         &'a self,
         request: &'a AppendRecordsRequest,
         request_id: &'a str,
     ) -> BoxFuture<'a, Result<AppendRecordsResponse, AppendError>> {
-        Box::pin(self.append(request, request_id))
+        let answer = self
+            .batch(request, request_id)
+            .and_then(|batch| self.appends.push(&self.link, &request.stream_id, batch));
+        Box::pin(async move {
+            let last = answer?.await.map_err(|_| {
+                RedisStoreError::Unavailable("The runtime of the Store stopped its appends".into())
+            })??;
+            Ok(AppendRecordsResponse {
+                last_offset: last.offset(),
+            })
+        })
     }
 
     fn read_records<'a>(

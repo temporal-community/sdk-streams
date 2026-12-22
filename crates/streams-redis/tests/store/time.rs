@@ -3,8 +3,8 @@
 use crate::{
     reads::until_blocked,
     support::{
-        MADE, NoRequestId, Redis, append, client, create, describe, keys, latest_key, period,
-        period_offset, read, reason, recent_keys, runtime, standalone, workflow,
+        MADE, NoRequestId, Redis, append, client, create, describe, keys, period, period_offset,
+        read, reason, recent_keys, requests_key, runtime, standalone, workflow,
     },
 };
 use redis::aio::MultiplexedConnection;
@@ -185,7 +185,7 @@ async fn the_hashes_of_a_producer_expire_after_its_last_batch() {
     };
     let client = append("s", &[b"y"]);
     let [_, log, _] = keys("temporal-streams", "s");
-    let latest = latest_key("temporal-streams", "s", workflow.producer.as_ref().unwrap());
+    let requests = requests_key("temporal-streams", "s", workflow.producer.as_ref().unwrap());
     let recent = recent_keys("temporal-streams", "s", client.producer.as_ref().unwrap());
     // The expiry of the log at the last batch of each Producer. Redis gives -2 for a key that
     // doesn't exist.
@@ -203,17 +203,17 @@ async fn the_hashes_of_a_producer_expire_after_its_last_batch() {
         tokio::time::sleep(Duration::from_millis(2)).await;
         store.append_records(request, request_id).await.unwrap();
         let mut pipe = redis::pipe();
-        for key in [&log, &latest, &recent[0], &recent[1]] {
+        for key in [&log, &requests, &recent[0], &recent[1]] {
             pipe.cmd("PEXPIRETIME").arg(key);
         }
-        let (log_at, latest_at, recent_0_at, recent_1_at): (i64, i64, i64, i64) =
+        let (log_at, requests_at, recent_0_at, recent_1_at): (i64, i64, i64, i64) =
             pipe.query_async(&mut admin).await.unwrap();
         if let Some(writer) = writes {
             wrote[writer] = log_at;
         }
         let expected = (wrote[0], wrote[1], wrote[1]);
         assert_eq!(
-            (latest_at, recent_0_at, recent_1_at),
+            (requests_at, recent_0_at, recent_1_at),
             expected,
             "{request_id}"
         );
@@ -272,7 +272,7 @@ async fn a_resend_within_the_resend_time_returns_its_first_answer() {
     }
     for request_id in ["r0", "r1"] {
         let again = store.append_records(&batch, request_id).await.unwrap();
-        assert!(again.first_offset > newest, "{request_id}");
+        assert!(again.last_offset > newest, "{request_id}");
         newest = again.last_offset;
     }
     // The window still has the last 16 batches.

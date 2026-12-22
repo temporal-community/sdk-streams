@@ -29,7 +29,10 @@ use temporalio_streams_redis::{
     },
     record::StoreLimits,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::watch,
+};
 
 /// A `redis-server` process of one test. The drop stops it, also when the test panics.
 pub(crate) struct Redis {
@@ -275,9 +278,20 @@ fn digest(producer: &Producer) -> String {
         .collect()
 }
 
-/// Returns the key of the latest attempt of a Workflow Producer.
-pub(crate) fn latest_key(prefix: &str, stream_id: &str, producer: &Producer) -> String {
-    format!("{}:latest:{}", base(prefix, stream_id), digest(producer))
+/// Returns the keys of the newest tries of the Stores that appended to a Stream.
+pub(crate) async fn tries_keys(
+    admin: &mut impl ConnectionLike,
+    prefix: &str,
+    stream_id: &str,
+) -> Vec<String> {
+    let pattern = format!("{}:tries:*", base(prefix, stream_id));
+    let keys = redis::cmd("KEYS").arg(pattern).query_async(admin).await;
+    keys.unwrap()
+}
+
+/// Returns the key of the hash of the request keys of a Workflow Producer.
+pub(crate) fn requests_key(prefix: &str, stream_id: &str, producer: &Producer) -> String {
+    format!("{}:requests:{}", base(prefix, stream_id), digest(producer))
 }
 
 /// Returns the two keys of the resend time of any other Producer.
@@ -338,18 +352,20 @@ pub(crate) async fn snapshot(
         pipe.cmd("PEXPIRETIME").arg(key);
     }
     let (meta, producers, log, a, b, c) = pipe.query_async(admin).await.unwrap();
-    // On a cluster, `KEYS` asks each primary. The key of a Producer's hash has two more parts.
-    let pattern = format!("{}:*:*", base(prefix, stream_id));
-    let names: Vec<String> = redis::cmd("KEYS")
-        .arg(pattern)
-        .query_async(admin)
-        .await
-        .unwrap();
     let mut hashes = BTreeMap::new();
-    for name in names {
-        let mut pipe = redis::pipe();
-        pipe.cmd("HGETALL").arg(&name).cmd("PEXPIRETIME").arg(&name);
-        hashes.insert(name, pipe.query_async(admin).await.unwrap());
+    // On a cluster, `KEYS` asks each primary.
+    for kind in ["requests", "recent"] {
+        let pattern = format!("{}:{kind}:*", base(prefix, stream_id));
+        let names: Vec<String> = redis::cmd("KEYS")
+            .arg(pattern)
+            .query_async(admin)
+            .await
+            .unwrap();
+        for name in names {
+            let mut pipe = redis::pipe();
+            pipe.cmd("HGETALL").arg(&name).cmd("PEXPIRETIME").arg(&name);
+            hashes.insert(name, pipe.query_async(admin).await.unwrap());
+        }
     }
     Snapshot {
         meta,
@@ -475,13 +491,49 @@ pub(crate) fn seeds(count: u64) -> Vec<u64> {
 }
 
 /// A TCP proxy between a Store and a Redis server. It can lose the reply of a script after Redis
-/// ran it, which is the fault of a connection that drops at the wrong moment.
+/// ran it, which is the fault of a connection that drops at the wrong moment. It can also hold
+/// script calls, and refuse every connection as a server that is down.
 pub(crate) struct Proxy {
     pub(crate) port: u16,
-    lose: Arc<AtomicBool>,
+    hooks: Arc<Hooks>,
     /// The bytes of the last script call, so a test can send it again as its client would.
     last_script: Arc<parking_lot::Mutex<Vec<u8>>>,
     accept: tokio::task::JoinHandle<()>,
+}
+
+/// What a test sets and sees of the proxies that share it.
+struct Hooks {
+    /// Whether the next script call loses its reply.
+    lose: AtomicBool,
+    /// The number of script calls that reached a proxy.
+    scripts: watch::Sender<usize>,
+    /// The number of script calls that go on to Redis. The later ones wait.
+    passed: watch::Sender<usize>,
+    server: watch::Sender<Server>,
+    /// The number of connections that a proxy closed while down.
+    refused: watch::Sender<usize>,
+    /// The number of relayed connections that ended.
+    closed: watch::Sender<usize>,
+}
+
+/// Whether the proxies relay to Redis, or close every connection as a server that is down does.
+#[derive(Clone, Copy, PartialEq)]
+enum Server {
+    Up,
+    Down,
+}
+
+impl Default for Hooks {
+    fn default() -> Self {
+        Self {
+            lose: AtomicBool::new(false),
+            scripts: watch::Sender::new(0),
+            passed: watch::Sender::new(usize::MAX),
+            server: watch::Sender::new(Server::Up),
+            refused: watch::Sender::new(0),
+            closed: watch::Sender::new(0),
+        }
+    }
 }
 
 impl Proxy {
@@ -489,21 +541,24 @@ impl Proxy {
         Self::start_with(target, Arc::default()).await
     }
 
-    /// Starts a proxy that loses a reply when `lose` is set, which several proxies can share.
-    async fn start_with(target: u16, lose: Arc<AtomicBool>) -> Self {
+    async fn start_with(target: u16, hooks: Arc<Hooks>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let armed = lose.clone();
+        let shared = hooks.clone();
         let last_script = Arc::<parking_lot::Mutex<Vec<u8>>>::default();
         let recorder = last_script.clone();
         let accept = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
-                tokio::spawn(relay(client, target, armed.clone(), recorder.clone()));
+                if *shared.server.borrow() == Server::Down {
+                    shared.refused.send_modify(|refused| *refused += 1);
+                    continue;
+                }
+                tokio::spawn(relay(client, target, shared.clone(), recorder.clone()));
             }
         });
         Self {
             port,
-            lose,
+            hooks,
             last_script,
             accept,
         }
@@ -519,7 +574,58 @@ impl Proxy {
 
     /// Makes the proxy close the connection of the next script call in place of its reply.
     pub(crate) fn lose_next_reply(&self) {
-        self.lose.store(true, Ordering::SeqCst);
+        self.hooks.lose.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn scripts(&self) -> usize {
+        *self.hooks.scripts.borrow()
+    }
+
+    pub(crate) async fn until_scripts(&self, count: usize) {
+        let mut scripts = self.hooks.scripts.subscribe();
+        let reached = scripts.wait_for(|scripts| *scripts >= count);
+        let reached = tokio::time::timeout(Duration::from_secs(20), reached).await;
+        assert!(
+            reached.is_ok(),
+            "{} of {count} script calls came",
+            self.scripts()
+        );
+    }
+
+    /// Lets the first `count` script calls through, counted from the start of the proxy. The
+    /// later ones wait at the proxy.
+    pub(crate) fn pass(&self, count: usize) {
+        self.hooks.passed.send_replace(count);
+    }
+
+    /// Closes every connection until `up`, as a server that is down does.
+    pub(crate) fn down(&self) {
+        self.hooks.server.send_replace(Server::Down);
+    }
+
+    pub(crate) fn up(&self) {
+        self.hooks.server.send_replace(Server::Up);
+    }
+
+    pub(crate) fn refused(&self) -> usize {
+        *self.hooks.refused.borrow()
+    }
+
+    pub(crate) async fn until_refused(&self, count: usize) {
+        let mut refused = self.hooks.refused.subscribe();
+        let reached = refused.wait_for(|refused| *refused >= count);
+        let reached = tokio::time::timeout(Duration::from_secs(20), reached).await;
+        assert!(
+            reached.is_ok(),
+            "the proxy refused fewer than {count} connections"
+        );
+    }
+
+    pub(crate) async fn until_closed(&self, count: usize) {
+        let mut closed = self.hooks.closed.subscribe();
+        let reached = closed.wait_for(|closed| *closed >= count);
+        let reached = tokio::time::timeout(Duration::from_secs(20), reached).await;
+        assert!(reached.is_ok(), "fewer than {count} relays ended");
     }
 }
 
@@ -549,7 +655,7 @@ pub(crate) async fn send_raw(port: u16, command: &[u8]) -> redis::Value {
 async fn relay(
     client: tokio::net::TcpStream,
     target: u16,
-    lose: Arc<AtomicBool>,
+    hooks: Arc<Hooks>,
     last_script: Arc<parking_lot::Mutex<Vec<u8>>>,
 ) {
     let Ok(server) = tokio::net::TcpStream::connect(("127.0.0.1", target)).await else {
@@ -560,14 +666,30 @@ async fn relay(
     // Whether this connection loses the next bytes that the server sends.
     let cut = AtomicBool::new(false);
     let requests = async {
-        let mut chunk = [0; 16 * 1024];
+        let (mut chunk, mut tail) = ([0; 16 * 1024], Vec::new());
         while let Ok(read @ 1..) = from_client.read(&mut chunk).await {
-            let script = chunk[..read].windows(7).any(|bytes| bytes == b"EVALSHA");
-            if script {
+            // A read can have several pipelined commands, and a header can start in the read
+            // before. The tail is one byte short of a header, so no header counts twice.
+            let seen = [&tail[..], &chunk[..read]].concat();
+            let header = b"\r\nEVALSHA";
+            let scripts = seen
+                .windows(header.len())
+                .filter(|bytes| bytes == header)
+                .count();
+            tail = seen[seen.len().saturating_sub(header.len() - 1)..].to_vec();
+            if scripts > 0 {
                 *last_script.lock() = chunk[..read].to_vec();
-            }
-            if script && lose.swap(false, Ordering::SeqCst) {
-                cut.store(true, Ordering::SeqCst);
+                // A call that waits here came before the test asked to lose a reply.
+                if hooks.lose.swap(false, Ordering::SeqCst) {
+                    cut.store(true, Ordering::SeqCst);
+                }
+                let mut number = 0;
+                hooks.scripts.send_modify(|count| {
+                    *count += scripts;
+                    number = *count;
+                });
+                let mut passed = hooks.passed.subscribe();
+                let _ = passed.wait_for(|passed| *passed >= number).await;
             }
             if to_server.write_all(&chunk[..read]).await.is_err() {
                 break;
@@ -583,10 +705,15 @@ async fn relay(
             }
         }
     };
+    let mut server = hooks.server.subscribe();
+    // A relay that wakes after `down` forwards nothing more, so a test knows what reached Redis.
     tokio::select! {
+        biased;
+        _ = server.wait_for(|server| *server == Server::Down) => {}
         () = requests => {}
         () = replies => {}
     }
+    hooks.closed.send_modify(|closed| *closed += 1);
 }
 
 /// A Redis Cluster of three primaries. Each node announces the port of a proxy of the test, so a
@@ -603,7 +730,7 @@ const NODE_SLOTS: u16 = 5461;
 
 impl Cluster {
     pub(crate) async fn start() -> Self {
-        let lose = Arc::<AtomicBool>::default();
+        let hooks = Arc::<Hooks>::default();
         let mut cluster = Self {
             nodes: Vec::new(),
             replicas: Vec::new(),
@@ -611,7 +738,7 @@ impl Cluster {
         };
         for at in 0..3 {
             let (port, bus) = (free_port(), free_port().to_string());
-            let proxy = Proxy::start_with(port, lose.clone()).await;
+            let proxy = Proxy::start_with(port, hooks.clone()).await;
             let announced = proxy.port.to_string();
             // The other nodes and the clients learn these two from the node.
             let announce = ["--cluster-announce-port", &announced];
@@ -731,6 +858,15 @@ impl Cluster {
 
     /// Returns whether a proxy lost the reply that `lose_next_reply` asked for.
     pub(crate) fn lost_the_reply(&self) -> bool {
-        !self.proxies[0].lose.load(Ordering::SeqCst)
+        !self.proxies[0].hooks.lose.load(Ordering::SeqCst)
+    }
+
+    /// Returns the number of script calls that reached any node.
+    pub(crate) fn scripts(&self) -> usize {
+        self.proxies[0].scripts()
+    }
+
+    pub(crate) async fn until_scripts(&self, count: usize) {
+        self.proxies[0].until_scripts(count).await;
     }
 }

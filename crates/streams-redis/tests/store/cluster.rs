@@ -2,15 +2,17 @@
 //! the client sends twice, a slot that migrates, and options for the wrong kind of servers.
 
 use crate::{
+    order::{by, records},
     reads::{page, until_blocked, waiting},
     support::{
-        Cluster, NoRequestId, Redis, Rng, append, client, create, describe, keys, latest_key, read,
-        reason, recent_keys, runtime, seeds, standalone, workflow,
+        Cluster, NoRequestId, Redis, Rng, append, client, create, describe, keys, read, reason,
+        recent_keys, requests_key, runtime, seeds, standalone, tries_keys, workflow,
     },
 };
+use futures_util::FutureExt;
 use std::{sync::Arc, time::Duration};
 use temporalio_streams_redis::{
-    AnyReason, CreateReason, RedisServers, RedisStoreOptions,
+    AnyReason, CreateReason, Fence, RedisServers, RedisStoreOptions,
     proto::{AppendRecordsRequest, StreamErrorReason},
 };
 
@@ -47,7 +49,7 @@ async fn a_null_endpoint_uses_the_host_of_the_seed_that_answered() {
     let primary = cluster.node_of(slot_of(&cluster.nodes[0], &log).await);
     until_blocked(&primary.url(), 1).await;
     let appended = store.append_no_id(&append("s", &[b"x"])).await.unwrap();
-    assert_eq!(read.await.unwrap(), Ok(page(&appended.first_offset, b"x")));
+    assert_eq!(read.await.unwrap(), Ok(page(&appended.last_offset, b"x")));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -75,7 +77,7 @@ async fn a_waiting_read_blocks_on_the_node_of_its_stream() {
             let got = read.await.unwrap();
             assert_eq!(
                 got,
-                Ok(page(&appended.first_offset, b"x")),
+                Ok(page(&appended.last_offset, b"x")),
                 "seed {seed}, {id:?}"
             );
         }
@@ -102,6 +104,22 @@ async fn a_cluster_resend_of_one_call_writes_once() {
         .map(|record| record.body.clone().unwrap().data);
     assert_eq!(bodies.collect::<Vec<_>>(), [b"a", b"b"]);
     assert_eq!(all.records.last().unwrap().offset, appended.last_offset);
+    // The key of the newest try sits in the slot of the Stream, so one script reaches both, and
+    // it expires an hour after the last try.
+    let [meta, ..] = keys(PREFIX, "s");
+    let slot = slot_of(&cluster.nodes[0], &meta).await;
+    let node = cluster.node_of(slot);
+    let [tries] = tries_keys(&mut node.admin().await, PREFIX, "s")
+        .await
+        .try_into()
+        .unwrap();
+    assert_eq!(slot_of(node, &tries).await, slot);
+    let left: i64 = redis::cmd("PTTL")
+        .arg(&tries)
+        .query_async(&mut node.admin().await)
+        .await
+        .unwrap();
+    assert!(0 < left && left <= 60 * 60 * 1000, "{left}");
 }
 
 async fn cluster_command(node: &Redis, args: &[&str]) -> String {
@@ -181,11 +199,11 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     let mut options = cluster.options();
     // The cluster connection tries a call again for most of this time.
     options.response_timeout = Duration::from_secs(1);
+    // A later attempt of a Workflow Producer then replaces what its hash holds.
+    options.fence = Fence::On;
     let store = Arc::new(runtime(options));
-    let unavailable = StreamErrorReason::StoreUnavailable;
     store.create_no_id(&create("s")).await.unwrap();
     store.append_no_id(&append("s", &[b"a"])).await.unwrap();
-    // Each later attempt of a Workflow Producer replaces what its hash holds.
     let attempt = |started| AppendRecordsRequest {
         producer: Some(workflow(started)),
         ..append("s", &[b"w"])
@@ -204,30 +222,25 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     let (source, target) = (migration.source, migration.target);
 
     // Redis refuses to run an append that makes a key, and nothing of it is written. That's the
-    // first append of a Stream, and the first append of a Producer to a Stream with Records.
+    // first append of a Stream, and the first append of a Producer to a Stream with Records. The
+    // Store tries such an append again until the slot is on one node.
     let first_of_stream = append(&fresh, &[b"x"]);
     let first_of_producer = AppendRecordsRequest {
         producer: Some(client("new")),
         ..append("s", &[b"n"])
     };
-    let refused = async |request: &AppendRecordsRequest| {
-        let before = (keys_on(source).await, keys_on(target).await);
-        let described = store.describe_stream(&describe(&request.stream_id)).await;
-        let error = store.append_no_id(request).await.unwrap_err();
-        assert_eq!(StreamErrorReason::from(error.reason), unavailable);
-        // The outage has the answer of Redis, and not only a timeout of the client.
-        assert!(error.message.contains("TRYAGAIN"), "{error}");
-        let after = store.describe_stream(&describe(&request.stream_id)).await;
-        assert_eq!(after, described);
-        assert_eq!((keys_on(source).await, keys_on(target).await), before);
-    };
-    let refused_appends = async || {
+    let unchanged = async || {
+        let described = store.describe_stream(&describe(&fresh)).await;
         let (on_source, on_target) = (keys_on(source).await, keys_on(target).await);
         assert!(!on_source.contains(&fresh_log) && !on_target.contains(&fresh_log));
-        refused(&first_of_stream).await;
-        refused(&first_of_producer).await;
+        (described, on_source, on_target)
     };
-    refused_appends().await;
+    let before = unchanged().await;
+    let tries = cluster.scripts();
+    let mut fresh_append = Box::pin(store.append_no_id(&first_of_stream));
+    assert!(fresh_append.as_mut().now_or_never().is_none());
+    cluster.until_scripts(tries + 2).await;
+    assert_eq!(unchanged().await, before);
 
     // The source still has every key of the Stream, so it serves it. A new period replaces what a
     // hash of the client holds, and the test makes it start now.
@@ -244,19 +257,25 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     store.append_no_id(&append("s", &[b"b"])).await.unwrap();
     store.append_no_id(&attempt(2)).await.unwrap();
 
-    let latest = latest_key(PREFIX, "s", &workflow(1));
+    let requests = requests_key(PREFIX, "s", &workflow(1));
+    let [tries] = tries_keys(&mut source.admin().await, PREFIX, "s")
+        .await
+        .try_into()
+        .unwrap();
     migration
         .move_keys(&[
             &meta,
             &log,
             &producers,
-            &latest,
+            &tries,
+            &requests,
             &recent_0,
             &recent_1,
             &fresh_meta,
         ])
         .await;
-    // The target has every key, and the source redirects each call to it.
+    // The target has every key, and the source redirects each call to it. The Stream doesn't wait
+    // for the append of another Stream.
     store.append_no_id(&attempt(3)).await.unwrap();
     let third = store.append_no_id(&append("s", &[b"c"])).await.unwrap();
     let all = store.read_records(&read("s", &[])).await.unwrap();
@@ -269,17 +288,87 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     let fourth = store.append_no_id(&append("s", &[b"d"])).await.unwrap();
     assert_eq!(
         waiting_read.await.unwrap(),
-        Ok(page(&fourth.first_offset, b"d"))
+        Ok(page(&fourth.last_offset, b"d"))
     );
-    refused_appends().await;
+    let before = (keys_on(source).await, keys_on(target).await);
+    let described = store.describe_stream(&describe("s")).await;
+    let tries = cluster.scripts();
+    let mut producer_append = Box::pin(store.append_no_id(&first_of_producer));
+    assert!(producer_append.as_mut().now_or_never().is_none());
+    cluster.until_scripts(tries + 2).await;
+    assert!(fresh_append.as_mut().now_or_never().is_none());
+    assert!(producer_append.as_mut().now_or_never().is_none());
+    assert_eq!(store.describe_stream(&describe("s")).await, described);
+    assert_eq!((keys_on(source).await, keys_on(target).await), before);
 
     migration.finish().await;
-    let request = append(&fresh, &[b"x"]);
-    let first = crate::faults::after_outage(|| store.append_no_id(&request))
-        .await
-        .unwrap();
+    let first = fresh_append.await.unwrap();
     let all = store.read_records(&read(&fresh, &[])).await;
-    assert_eq!(all, Ok(page(&first.first_offset, b"x")));
+    assert_eq!(all, Ok(page(&first.last_offset, b"x")));
+    let newest = producer_append.await.unwrap();
+    let all = store.read_records(&read("s", &[])).await.unwrap();
+    assert_eq!(all.records.len(), 8);
+    assert_eq!(all.records.last().unwrap().offset, newest.last_offset);
+}
+
+// The sender of the Stream runs at the first await, so the calls before it go in one request.
+#[tokio::test]
+#[ignore = "needs Redis"]
+async fn a_known_producer_waits_behind_a_new_one_while_their_slot_migrates() {
+    let cluster = Cluster::start().await;
+    let mut options = cluster.options();
+    // The cluster connection tries a call again for most of this time.
+    options.response_timeout = Duration::from_secs(1);
+    let store = runtime(options);
+    store.create_no_id(&create("s")).await.unwrap();
+    store.append_no_id(&by(workflow(1), b"w")).await.unwrap();
+    // The script of a request has the keys of each call. One script call shows they share a slot.
+    let tries = cluster.scripts();
+    let calls = [by(client("known"), b"k"), by(workflow(1), b"x")];
+    let appends: Vec<_> = calls
+        .iter()
+        .map(|call| store.append_records(call, ""))
+        .collect();
+    for append in appends {
+        append.await.unwrap();
+    }
+    assert_eq!(cluster.scripts(), tries + 1);
+
+    let [meta, log, producers] = keys(PREFIX, "s");
+    let requests = requests_key(PREFIX, "s", &workflow(1));
+    let [recent_0, recent_1] = recent_keys(PREFIX, "s", &client("known"));
+    let migration = Migration::start(&cluster, &meta).await;
+    let described = store.describe_stream(&describe("s")).await;
+    // Redis refuses the first append of a Producer while the slot migrates, since it makes keys.
+    // It refuses the whole script, so the known Producer's append after it waits too.
+    let tries = cluster.scripts();
+    let calls = [by(client("new"), b"n"), by(workflow(1), b"y")];
+    let mut appends: Vec<_> = calls
+        .iter()
+        .map(|call| Box::pin(store.append_records(call, "")))
+        .collect();
+    cluster.until_scripts(tries + 2).await;
+    for append in &mut appends {
+        assert!(append.as_mut().now_or_never().is_none());
+    }
+    assert_eq!(store.describe_stream(&describe("s")).await, described);
+
+    let tries = tries_keys(&mut migration.source.admin().await, PREFIX, "s").await;
+    let [tries] = tries.try_into().unwrap();
+    let moved = [
+        &meta, &log, &producers, &tries, &requests, &recent_0, &recent_1,
+    ];
+    migration.move_keys(&moved).await;
+    migration.finish().await;
+    let mut last = Vec::new();
+    for append in appends {
+        last.push(append.await.unwrap().last_offset);
+    }
+    let all = records(&store, "s").await;
+    let data: Vec<_> = all.iter().map(|(data, _)| data.as_slice()).collect();
+    assert_eq!(data, [&b"w"[..], b"k", b"x", b"n", b"y"]);
+    let offsets: Vec<_> = all[3..].iter().map(|(_, offset)| offset.clone()).collect();
+    assert_eq!(offsets, last);
 }
 
 #[tokio::test(flavor = "multi_thread")]
