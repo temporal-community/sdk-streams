@@ -2,8 +2,8 @@
 //! outage.
 
 use crate::support::{
-    NoRequestId, Proxy, Redis, Rng, append, client, create, keys, read, record, runtime, seeds,
-    send_raw, standalone, store_keys, workflow, workflow_append,
+    NoRequestId, Proxy, Redis, Rng, append, client, create, keys, read, reason, record, runtime,
+    seeds, send_raw, standalone, store_keys, workflow, workflow_append,
 };
 use futures_util::{
     FutureExt,
@@ -354,6 +354,9 @@ async fn a_late_try_of_a_sender_that_stopped_writes_nothing() {
     });
     proxy.until_scripts(held + 1).await;
     let late = proxy.last_script();
+    // A call of this runtime waits behind the try, in the queue of the sender that stops.
+    let waits = by(client("c"), b"waits");
+    let waits = store.append_records(&waits, "");
     stop.send(()).unwrap();
     tokio::task::spawn_blocking(|| first.join().unwrap())
         .await
@@ -366,6 +369,7 @@ async fn a_late_try_of_a_sender_that_stopped_writes_nothing() {
     proxy.up();
     proxy.pass(usize::MAX);
     store.append_no_id(&by(client("c"), b"b")).await.unwrap();
+    assert_eq!(reason(waits.await), StreamErrorReason::StoreCorrupt);
     let reply = send_raw(redis.port, &late).await;
     assert!(late_try(&reply), "{reply:?}");
     let data: Vec<_> = records(&store, "s").await;

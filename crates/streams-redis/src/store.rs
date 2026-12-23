@@ -266,7 +266,8 @@ impl StreamStore for RedisStore {
             .and_then(|batch| self.appends.push(&self.link, &request.stream_id, batch));
         Box::pin(async move {
             let last = answer?.await.map_err(|_| {
-                RedisStoreError::Unavailable("The runtime of the Store stopped its appends".into())
+                let stopped = "The Tokio runtime that sent the appends of the Stream stopped";
+                RedisStoreError::Unavailable(stopped.into())
             })??;
             Ok(AppendRecordsResponse {
                 last_offset: last.map_or_else(Vec::new, EntryId::offset),

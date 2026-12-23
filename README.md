@@ -34,7 +34,8 @@ protos, so you don't need another crate.
 
 The Store takes an append at the call, not at the first poll of its future, so call it inside a
 Tokio runtime. The task that sends the appends of a Stream runs on the runtime of the call that
-started it. If that runtime stops, the appends that wait for the task fail with `STORE_CORRUPT`.
+started it. If that runtime stops, the appends that wait for the task fail. The Store returns
+`STORE_UNAVAILABLE` for them, and the `StreamRuntime` reports that as `STORE_CORRUPT`.
 The Store writes the appends to one Stream in the order of the calls, and sends the appends that
 wait in one request. Through an outage it sends an append again with the same request key, so the
 future stays pending until Redis answers. Each try sends only the appends whose futures are still

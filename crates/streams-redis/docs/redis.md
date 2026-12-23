@@ -112,9 +112,10 @@ last try of its Store. TCP stops sending a held try long before that, and Linux 
 the order.
 
 The number belongs to the Store, not to the task of a Stream. So it also orders the tries of a task
-that stopped with its runtime. Such a task fails the appends that wait in its queue with
-`STORE_CORRUPT`, also those of callers on other runtimes. Two Stores keep no order between them:
-a late try of a dropped Store can still write after the appends of a new one.
+that stopped with its runtime. Such a task fails the appends that wait in its queue, also those of
+callers on other runtimes. The Store returns `STORE_UNAVAILABLE` for them, and a `StreamRuntime`
+reports that as `STORE_CORRUPT`, because a Store must not give up an append. Two Stores keep no
+order between them: a late try of a dropped Store can still write after the appends of a new one.
 
 ## Log and offsets
 
