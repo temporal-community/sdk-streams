@@ -330,6 +330,26 @@ const COUNT_KEY: &str = "temporal-streams:{temporal-streams/buckets}";
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Redis"]
+async fn a_store_keeps_a_stream_in_the_bucket_of_its_own_count() {
+    let redis = Redis::start(&[]);
+    let mut options = standalone(redis.url());
+    options.buckets = 1000.try_into().unwrap();
+    let store = runtime(options);
+    // An append with another count than the create would find no Stream.
+    store.create_no_id(&create("s")).await.unwrap();
+    store.append_no_id(&append("s", &[b"a"])).await.unwrap();
+    // `s` is in bucket 461 of 1000, and in bucket 61 of the default 64.
+    let mut written: Vec<String> = redis::cmd("KEYS")
+        .arg("*")
+        .query_async(&mut redis.admin().await)
+        .await
+        .unwrap();
+    written.retain(|key| !key.starts_with("temporal-streams:{temporal-streams/461}:s:"));
+    assert_eq!(written, [COUNT_KEY]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Redis"]
 async fn a_store_with_another_count_of_buckets_is_an_outage() {
     let redis = Redis::start(&[]);
     let proxy = Proxy::start(redis.port).await;
