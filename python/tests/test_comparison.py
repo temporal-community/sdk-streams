@@ -40,10 +40,8 @@ from temporalio_streams_redis import RedisStreamStore
 
 CONTEXT = StreamStoreCallContext()
 
-# The window of each Store. It's small, so a seed passes its edge.
-WINDOW = 3
 # The calls of one seed. All the Producers share them, so more Producers need more
-# calls for a seed to pass the edge of the window as often.
+# calls for each of them to append as often.
 STEPS = 200
 STREAMS = ("a", "b")
 
@@ -117,12 +115,12 @@ class Side:
 def producer(rng: random.Random) -> Producer:
     """Return the Producer of one of the five kinds, with a random attempt.
 
-    The test has few Producers, so many of them send more batches than a Store
-    remembers. A Workflow Task id, a Local Activity seq and a scheduled event id
-    are 0 or 1. Each Store builds its own Producer key, so they must agree on
-    Producers that differ only in one of these ids. A Local Activity with the seq 1
-    and a Workflow Activity with the scheduled event id 1 have equal ids, so only
-    the kind tells their Producers apart.
+    The test has few Producers, so many of them append to a Stream more than once.
+    A Workflow Task id, a Local Activity seq and a scheduled event id are 0 or 1.
+    Each Store builds its own Producer key, so they must agree on Producers that
+    differ only in one of these ids. A Local Activity with the seq 1 and a Workflow
+    Activity with the scheduled event id 1 have equal ids, so only the kind tells
+    their Producers apart.
     """
     number = lambda: rng.choice([1, 255, 256, 2**31 - 1])  # noqa: E731
     task = lambda: WorkflowTaskAttempt(  # noqa: E731
@@ -177,9 +175,8 @@ class Calls:
     """The generator of the calls of one seed."""
 
     rng: random.Random
-    # The appends that each kind of Producer sent to a Stream with their request ids, the newest
-    # last, for the resends.
-    sent: dict[tuple[str, str | None], list[tuple[AppendRecordsRequest, str]]] = field(
+    # The Producers of each kind that appended to a Stream, the newest last.
+    producers: dict[tuple[str, str | None], list[Producer]] = field(
         default_factory=dict
     )
     created: set[str] = field(default_factory=set)
@@ -212,22 +209,23 @@ class Calls:
     def _append(self, stream_id: str) -> tuple[AppendRecordsRequest, str]:
         rng = self.rng
         batch = AppendRecordsRequest(stream_id=stream_id, producer=producer(rng))
-        request_id = ""
         kind = batch.producer.WhichOneof("kind")
-        earlier = self.sent.setdefault((stream_id, kind), [])
-        if earlier and rng.random() < 0.4:
-            # The request id of a batch around the place where a Store forgets one. A Store
-            # knows a batch by its request id alone, so the append is a repeat with the earlier
-            # Producer and with a new one.
-            again, request_id = rng.choice(earlier[-(WINDOW + 2) :])
-            if rng.random() < 0.85:
-                batch.producer.CopyFrom(again.producer)
-        elif rng.random() < 0.7:
-            request_id = f"r{sum(map(len, self.sent.values()))}"
-        # A resend has other Records than its first send, since a Store compares none.
+        earlier = self.producers.setdefault((stream_id, kind), [])
+        # An attempt needs several appends to reach each case of the `sequence` rule, so a recent
+        # Producer often appends again.
+        if earlier and rng.random() < 0.6:
+            batch.producer.CopyFrom(rng.choice(earlier[-5:]))
+        earlier.append(batch.producer)
+        if kind == "workflow":
+            # With few values, an attempt often sends its next append, a repeat, or an append
+            # that is out of sequence.
+            batch.sequence = rng.randrange(1, 5)
+        # A caller sends each request id once. Only the Redis Store remembers one, for the
+        # requests that it sends again.
+        request_id = rng.choice(["", f"r{rng.getrandbits(64)}"])
+        # A repeat has other Records than the first append, since a Store compares none.
         for _ in range(1 + rng.randrange(3)):
             batch.records.add(body=Payload(data=rng.randbytes(rng.randrange(20))))
-        earlier.append((batch, request_id))
         return batch, request_id
 
 
@@ -237,12 +235,8 @@ async def test_the_redis_store_answers_as_the_memory_store(redis: Redis, fence: 
     for seed in [int(seed)] if seed else range(1, 21):
         calls = Calls(random.Random(seed))
         prefix = f"compare-{uuid.uuid4()}"
-        redis_side = Side(
-            RedisStreamStore(
-                redis.url, key_prefix=prefix, fence=fence, resend_window=WINDOW
-            )
-        )
-        memory_side = Side(MemoryStreamStore(fence=fence, resend_window=WINDOW))
+        redis_side = Side(RedisStreamStore(redis.url, key_prefix=prefix, fence=fence))
+        memory_side = Side(MemoryStreamStore(fence=fence))
         for step in range(STEPS):
             records = {
                 stream: len(found) for stream, found in redis_side.offsets.items()
