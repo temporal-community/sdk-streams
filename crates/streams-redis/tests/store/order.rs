@@ -392,10 +392,7 @@ async fn a_store_behind_the_newest_try_of_its_id_passes_it_after_one_refused_try
     went_on.arg(&tries).arg("n").arg(newest);
     let _: () = went_on.query_async(&mut admin).await.unwrap();
     let scripts = proxy.scripts();
-    let next = append("s", &[b"b"]);
-    let appended = store.append_no_id(&next);
-    let appended = tokio::time::timeout(Duration::from_secs(10), appended).await;
-    appended.unwrap().unwrap();
+    store.append_no_id(&append("s", &[b"b"])).await.unwrap();
     assert_eq!(proxy.scripts(), scripts + 2);
     let mut number = redis::cmd("HGET");
     number.arg(&tries).arg("n");

@@ -252,7 +252,11 @@ impl NoRequestId for StreamRuntime {
         &self,
         request: &AppendRecordsRequest,
     ) -> Result<AppendRecordsResponse, AppendError> {
-        self.append_records(request, "").await
+        // The Store sends an append again through an outage, so without this limit a test waits
+        // forever on an outage that it doesn't expect.
+        let appended = self.append_records(request, "");
+        let appended = tokio::time::timeout(Duration::from_secs(60), appended).await;
+        appended.expect("the append got no answer")
     }
 }
 
