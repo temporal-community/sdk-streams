@@ -75,11 +75,11 @@ the window for each append, so its time grows with the appends times the window.
 a script short.
 
 The script writes the batches of a request in order and answers each append. A refused append,
-such as a `FENCED` one, fails no other append of its request. The one exception is a Workflow Task
-attempt that wrote before. Its later appends then come after a missing one, so each of them gets
-`OUT_OF_SEQUENCE`. A Redis error ends the script, and the batches before it stay written. If that
-error is no outage, the Store sends each append of the request alone, and the written ones get their
-answers from the window.
+such as a `FENCED` one, fails no other append of its request, with one exception. After a refused
+append of a Workflow Task attempt that wrote before, the later appends of that attempt come after a
+missing one, so each of them gets `OUT_OF_SEQUENCE`. A Redis error ends the script, and the batches
+before it stay written. If that error is no outage, the Store sends each append of the request
+alone, and the written ones get their answers from the window.
 
 An outage is a failure that a create or a read reports as `STORE_UNAVAILABLE`, such as a lost
 connection, a missing permission or a `TRYAGAIN`. Through it the Store keeps the appends and sends
@@ -151,9 +151,9 @@ When the Store or the Redis cluster client sends a request again after a lost re
 finds its batches there. An append with a request key of the window gets the first answer, also
 after a later attempt wrote. It adds no Records and does not extend retention.
 
-Each Store has a separate window, so the script doesn't look for the batches of another Store. It
-finds a repeated append of a Workflow by its `sequence`. It writes a repeated append of a client or
-an Activity again.
+Each Store has a separate window, so the script doesn't find a batch that another Store wrote. If
+another Store sends that batch again, the script still knows an append of a Workflow by its
+`sequence`. It writes an append of a client or an Activity a second time.
 
 The window expires `retention` after the last batch of its Store. A Store that sends one request
 again for longer than that can write an append of a client or an Activity twice.
@@ -221,7 +221,7 @@ Actual costs depend on ids, payloads and Redis configuration.
 | Workflow Producer with one attempt | 210 bytes |
 | Each further attempt of a Workflow Producer | 64 bytes |
 | Any other Producer | 175 bytes |
-| Window of a Store with 16 batches | 930 bytes |
+| Window of a Store with 16 batches | 730 bytes |
 | 100-byte Record alone in a batch | 220 bytes |
 | 100-byte Record in a batch of 100 | 120 bytes |
 

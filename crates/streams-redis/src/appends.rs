@@ -225,7 +225,8 @@ impl Sender {
         let Some(queue) = streams.get_mut(&self.stream_id) else {
             return Vec::new();
         };
-        // The window of the Store then has each batch of a request that it sends again.
+        // A request has at most `resend_window` calls, so the window of the Store has each batch
+        // of a request that it sends again.
         let calls = next_request(&mut queue.waiting, self.link.settings.resend_window);
         if calls.is_empty() {
             streams.remove(&self.stream_id);

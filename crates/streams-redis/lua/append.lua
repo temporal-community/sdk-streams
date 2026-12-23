@@ -22,8 +22,8 @@ local meta, log, producers, tries, window = KEYS[1], KEYS[2], KEYS[3], KEYS[4], 
 local fence, window_size, try = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3])
 -- A batch in the window is its request key and the two numbers of its answer, 8 bytes each.
 local REQUEST, BATCH = 16, 32
--- A Workflow Producer has this for each attempt. It's the attempt key, the first and the highest
--- `sequence` that the Store wrote, and the two numbers of the answer of the highest one.
+-- The bytes of one attempt in the state of a Workflow Producer. They are the attempt key, the first
+-- and the highest `sequence` that the Store wrote, and the offset of the highest one.
 local WRITTEN = ATTEMPT + 32
 -- TCP gives up on a held try long before an hour. A try that lands later than that could break
 -- the order.
@@ -116,6 +116,7 @@ local function append(call)
         if sequence == highest then
           return {ms, seq}
         elseif lowest <= sequence and sequence < highest then
+          -- Redis sends `false` as a nil. A Lua nil would end the list of the answers here.
           return false
         elseif sequence ~= highest + 1 then
           local range = 'The append has the sequence %.0f, and the Store wrote %.0f to %.0f of its '

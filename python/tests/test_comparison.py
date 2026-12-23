@@ -216,9 +216,9 @@ class Calls:
         kind = batch.producer.WhichOneof("kind")
         earlier = self.sent.setdefault((stream_id, kind), [])
         if earlier and rng.random() < 0.4:
-            # The request id of a batch around the place where a Store forgets one. With the
-            # earlier Producer it's a resend. A new Producer of the kind can have another
-            # attempt or other ids, and then it isn't a resend.
+            # The request id of a batch around the place where a Store forgets one. A Store
+            # knows a batch by its request id alone, so the append is a repeat with the earlier
+            # Producer and with a new one.
             again, request_id = rng.choice(earlier[-(WINDOW + 2) :])
             if rng.random() < 0.85:
                 batch.producer.CopyFrom(again.producer)
