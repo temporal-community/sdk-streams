@@ -30,5 +30,4 @@
   1024 at most. The first Store that creates or appends records the count in Redis. A Store with
   another count fails its creates, reads and describes with `STORE_UNAVAILABLE`, and its appends
   wait. The same holds for each Store of the prefix while the key of the count holds a value that
-  isn't a count, until an operator sets it. The Redis user of a Producer needs `+set`, and of a
-  Reader `+get`.
+  isn't a count, until an operator sets it. The Redis user of a Reader needs `+get`.

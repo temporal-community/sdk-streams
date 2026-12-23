@@ -22,9 +22,9 @@ The scripts in `lua/` define the stored format. An entry id below means Redis `<
 
 The Streams of a key prefix are in a fixed number of buckets, the `buckets` option, 64 by default.
 The hash tag of a key holds its prefix and bucket, so the keys of a bucket share one Redis Cluster
-slot, and each prefix has its own hash tags. Each Stream uses three keys, and two more
-for each Store that appends to it, all in its bucket. `<prefix>` is `key_prefix`. `<id>` is the
-Stream id as it is. `<store>` is a random id that each Store takes when it starts.
+slot, and each prefix has its own hash tags. Each Stream uses three keys, and two more for each
+Store that appends to it, all in its bucket. `<prefix>` is `key_prefix`. `<id>` is the Stream id as
+it is. `<store>` is a random id that each Store takes when it starts.
 
 `<bucket>` is the first 8 bytes of SHA-256 of the UTF-8 Stream id, as a big-endian number, modulo
 `buckets`. With the default prefix and 64 buckets, the Stream `s` is in bucket 61, and its meta key
@@ -35,8 +35,8 @@ is `temporal-streams:{temporal-streams/61}:s:meta`.
 | `<prefix>:{<prefix>/<bucket>}:<id>:meta` | hash | Stream state |
 | `<prefix>:{<prefix>/<bucket>}:<id>:log` | stream | One entry per Record |
 | `<prefix>:{<prefix>/<bucket>}:<id>:producers` | hash | One field per Producer |
-| `<prefix>:{<prefix>/<bucket>}:<id>:tries:<store>` | hash | The number of the newest try of a Store, in field `n` |
-| `<prefix>:{<prefix>/<bucket>}:<id>:window:<store>` | string | The newest batches that a Store wrote |
+| `<prefix>:{<prefix>/<bucket>}:<id>:tries:<store>` | hash | The newest try number, in field `n` |
+| `<prefix>:{<prefix>/<bucket>}:<id>:window:<store>` | string | The newest batches of a Store |
 | `<prefix>:{<prefix>/buckets}` | string | The count of buckets of the prefix |
 
 Keys contain no Temporal namespace. Use a separate prefix or Redis deployment for each namespace.
@@ -246,13 +246,13 @@ Actual costs depend on ids, payloads and Redis configuration.
 | Workflow Producer with one attempt | 210 bytes |
 | Each further attempt of a Workflow Producer | 64 bytes |
 | Any other Producer | 175 bytes |
-| Window of a Store with 16 batches | 730 bytes |
+| Window of a Store with 16 batches | 750 bytes |
 | 100-byte Record alone in a batch | 220 bytes |
 | 100-byte Record in a batch of 100 | 120 bytes |
 
 An append rewrites the value of its Producer and the window of its Store, and updates key expiry.
-With the default window, one 100-byte Record adds about 1,820 bytes to AOF and replication.
-A batch of 100 such Records adds about 21,640 bytes.
+With the default window, one 100-byte Record adds about 2,040 bytes to AOF and replication.
+A batch of 100 such Records adds about 23,800 bytes.
 
 ## Reads and expiry
 
