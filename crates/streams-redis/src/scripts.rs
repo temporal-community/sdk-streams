@@ -12,7 +12,7 @@ use redis::{
     Cmd, ErrorKind, FromRedisValue, ParsingError, RedisError, RedisResult, RedisWrite, Script,
     ServerErrorKind, ToRedisArgs, Value, aio::ConnectionLike, from_redis_value,
 };
-use std::{num::NonZeroUsize, slice, sync::LazyLock, time::Duration};
+use std::{num::NonZeroUsize, sync::LazyLock, time::Duration};
 
 const STATE: &str = include_str!("../lua/state.lua");
 const WRITE: &str = include_str!("../lua/write.lua");
@@ -166,32 +166,14 @@ impl ToRedisArgs for CreateArgs {
     }
 }
 
-/// The hashes of a Producer that remember its request keys.
-pub(crate) enum Hashes {
-    /// The one hash of a Workflow Producer, for every attempt.
-    Requests(String),
-    /// The two hashes of the resend time of any other Producer.
-    Recent([String; 2]),
-}
-
-impl Hashes {
-    pub(crate) fn keys(&self) -> &[String] {
-        match self {
-            Hashes::Requests(key) => slice::from_ref(key),
-            Hashes::Recent(keys) => keys,
-        }
-    }
-}
-
 /// One call of an append, as the script takes it. The Store builds it when the caller calls, so
 /// each try of the call has the same request key.
 pub(crate) struct Batch {
     pub(crate) field: Vec<u8>,
     pub(crate) attempt: AttemptKey,
     pub(crate) request: RequestKey,
+    pub(crate) sequence: i64,
     pub(crate) producer: Vec<u8>,
-    pub(crate) period_offset: u64,
-    pub(crate) hashes: Hashes,
     pub(crate) bodies: Vec<Vec<u8>>,
 }
 
@@ -206,9 +188,8 @@ impl ToRedisArgs for Batch {
         out.write_arg(&self.field);
         out.write_arg(&self.attempt);
         out.write_arg(&self.request);
+        self.sequence.write_redis_args(out);
         out.write_arg(&self.producer);
-        self.period_offset.write_redis_args(out);
-        self.hashes.keys().len().write_redis_args(out);
         self.bodies.len().write_redis_args(out);
         self.bodies.write_redis_args(out);
     }
@@ -218,7 +199,6 @@ impl ToRedisArgs for Batch {
 pub(crate) struct AppendArgs<'a> {
     pub(crate) fence: Fence,
     pub(crate) window: NonZeroUsize,
-    pub(crate) resend_time: Millis,
     pub(crate) try_number: u64,
     pub(crate) batches: Vec<&'a Batch>,
 }
@@ -227,11 +207,10 @@ impl ToRedisArgs for AppendArgs<'_> {
     fn write_redis_args<W: ?Sized + RedisWrite>(&self, out: &mut W) {
         self.fence.write_redis_args(out);
         // A Lua number holds `window * 32` exactly only up to 2^53, so a window above `u32::MAX`
-        // counts as that. A value of Redis holds 512 MB, so no Producer has that many batches.
+        // counts as that. A value of Redis holds 512 MB, so no window has that many batches.
         u32::try_from(self.window.get())
             .unwrap_or(u32::MAX)
             .write_redis_args(out);
-        self.resend_time.write_redis_args(out);
         self.try_number.write_redis_args(out);
         for batch in &self.batches {
             batch.write_redis_args(out);
@@ -272,8 +251,9 @@ impl FromRedisValue for Created {
 
 /// The answer of the append script for one call.
 pub(crate) enum Appended {
-    /// The id of the last Record of the batch, which this try or an earlier one wrote.
-    Last(EntryId),
+    /// The Stream has the batch, from this call or from an earlier one of the same append. The id
+    /// is that of its last Record, if the Store still knows it.
+    Written(Option<EntryId>),
     /// The refusal of this call. The calls after it still ran.
     Refused(RedisError),
 }
@@ -283,8 +263,8 @@ impl FromRedisValue for Appended {
         match value {
             Value::ServerError(error) => Ok(Self::Refused(error.into())),
             value => {
-                let (ms, seq) = from_redis_value(value)?;
-                Ok(Self::Last(EntryId { ms, seq }))
+                let last: Option<(u64, u64)> = from_redis_value(value)?;
+                Ok(Self::Written(last.map(|(ms, seq)| EntryId { ms, seq })))
             }
         }
     }

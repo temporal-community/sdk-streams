@@ -1,31 +1,30 @@
 -- Appends the batches of the calls of one request, in the order of the calls. Each call has one
 -- batch of one Producer.
 --
--- KEYS: the meta key, the log, the Producers, the newest try of the Store, then the hashes of each
--- call in that order. A Workflow Producer has the hash of its request keys, and any other Producer
--- has the two hashes of its resend time.
+-- KEYS: the meta key, the log, the Producers, the newest try of the Store, the window of the Store.
 -- ARGV:
 -- 1. `1` when the Store fences
--- 2. The number of batches that the Store remembers for a Producer
--- 3. The resend time in ms
--- 4. The number of this try, which is above the number of each earlier try of the Store
+-- 2. The number of batches that the window of the Store holds
+-- 3. The number of this try, which is above the number of each earlier try of the Store
 -- Then for each call:
 -- 1. The field of the Producer
 -- 2. The attempt key of the batch (28 bytes)
 -- 3. The request key of the batch (16 bytes)
--- 4. The encoded Producer
--- 5. Where the periods of the Producer start within the resend time, in ms
--- 6. The number of hashes of the call in KEYS, 1 or 2
--- 7. The number of Records, 1 or more
--- 8. The encoded body of each Record, one argument each
+-- 4. The `sequence` of the batch, 1 or more for a Workflow Producer and 0 for any other one
+-- 5. The encoded Producer
+-- 6. The number of Records, 1 or more
+-- 7. The encoded body of each Record, one argument each
 --
 -- Returns one answer for each call, in the order of the calls. It's the `<ms>` of the batch's
--- Records and the `<seq>` of the last one, or the refusal of that call alone.
-local meta, log, producers, tries = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
-local fence, window = ARGV[1], tonumber(ARGV[2])
-local resend_time, try = tonumber(ARGV[3]), tonumber(ARGV[4])
--- A remembered batch is its request key and the two numbers of its answer, 8 bytes each.
+-- Records and the `<seq>` of the last one, or the refusal of that call alone. It's nil for a batch
+-- that the Stream has and whose ids the Store no longer knows.
+local meta, log, producers, tries, window = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
+local fence, window_size, try = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3])
+-- A batch in the window is its request key and the two numbers of its answer, 8 bytes each.
 local REQUEST, BATCH = 16, 32
+-- A Workflow Producer has this for each attempt. It's the attempt key, the first and the highest
+-- `sequence` that the Store wrote, and the two numbers of the answer of the highest one.
+local WRITTEN = ATTEMPT + 32
 -- TCP gives up on a held try long before an hour. A try that lands later than that could break
 -- the order.
 local TRY_KEPT = 60 * 60 * 1000
@@ -46,50 +45,24 @@ if try < stored then
 end
 -- Written first, so Redis refuses `OOM` or `READONLY` with nothing written. A `WAIT` after a
 -- resend then covers the batch that an earlier try wrote.
-redis.call('HSET', tries, 'n', ARGV[4])
+redis.call('HSET', tries, 'n', ARGV[3])
 redis.call('PEXPIREAT', tries, now + TRY_KEPT)
-
--- Makes a hash hold `fields`, a list of names and values, and nothing else. It keeps the key,
--- since a slot that migrates refuses a script that makes a key.
-local function replace(key, fields)
-  local old = redis.call('HKEYS', key)
-  redis.call('HSET', key, unpack(fields))
-  local kept, gone = {}, {}
-  for at = 1, #fields, 2 do
-    kept[fields[at]] = true
-  end
-  for _, name in ipairs(old) do
-    if not kept[name] then
-      gone[#gone + 1] = name
-    end
-  end
-  -- Lua passes a few thousand arguments to a call at most.
-  for at = 1, #gone, 1000 do
-    redis.call('HDEL', key, unpack(gone, at, math.min(at + 999, #gone)))
-  end
-end
 
 -- Reads every call first, so that a refusal of the whole Stream answers each of them.
 local calls = {}
-local arg, key = 5, 5
+local arg = 4
 while arg <= #ARGV do
-  local hashes, records = tonumber(ARGV[arg + 5]), tonumber(ARGV[arg + 6])
-  local call = {
+  local records = tonumber(ARGV[arg + 5])
+  calls[#calls + 1] = {
     field = ARGV[arg],
     attempt = ARGV[arg + 1],
     request = ARGV[arg + 2],
-    producer = ARGV[arg + 3],
-    period_offset = tonumber(ARGV[arg + 4]),
-    first_record = arg + 7,
-    last_record = arg + 6 + records,
+    sequence = tonumber(ARGV[arg + 3]),
+    producer = ARGV[arg + 4],
+    first_record = arg + 6,
+    last_record = arg + 5 + records,
   }
-  if hashes == 1 then
-    call.requests = KEYS[key]
-  else
-    call.recent = {KEYS[key], KEYS[key + 1]}
-  end
-  calls[#calls + 1] = call
-  arg, key = arg + 7 + records, key + hashes
+  arg = arg + 6 + records
 end
 
 local function each(answer)
@@ -111,58 +84,48 @@ if not retention or retention < 1 or retention > 2^52 or retention ~= math.floor
   return each(refuse('STORE_CORRUPT', 'Invalid Stream retention'))
 end
 local expires = now + retention
--- A refused command keeps the writes before it, so each call checks the commands that run after
--- its first `XADD`, also those that only a new period or attempt runs.
-require_access('HSET', producers, 'f', '')
-local expiring, checked = {log, producers}, {}
-for _, call in ipairs(calls) do
-  for _, hash in ipairs(call.recent or {call.requests}) do
-    if not checked[hash] then
-      checked[hash], expiring[#expiring + 1] = true, hash
-      require_access('HGET', hash, 'p')
-      require_access('HKEYS', hash)
-      require_access('HSET', hash, 'p', 0)
-      require_access('HDEL', hash, 'p')
-    end
-  end
-end
-check_expiry(meta, expiring, expires)
+-- A refused command keeps the writes before it, so check the commands that run after the first
+-- `XADD` here.
+local keys = {log, producers, window}
+require_write('HSET', producers, 'f', '')
+require_write('SET', window, '')
+check_expiry(meta, keys, expires)
+local batches = redis.call('GET', window) or ''
 
 -- Returns the answer of one call. A write moves `stream.newest`, so the next call writes after it.
 local function append(call)
-  local field, attempt, request = call.field, call.attempt, call.request
-  -- Each period of the resend time has a hash, at the key of its parity, with the period in `p`.
-  -- The Store answers from it for the rest of its period and the whole next one.
-  local requests, current, previous = call.requests, nil, nil
-  local period = math.floor((now + call.period_offset) / resend_time)
-  if call.recent then
-    current, previous = call.recent[1 + period % 2], call.recent[2 - period % 2]
-  end
-  -- Returns the answer of the request in the hash of period `at`, or nil when it's another period.
-  local function in_period(hash, at)
-    local held = redis.call('HMGET', hash, 'p', request)
-    if tonumber(held[1]) == at then
-      return held[2]
-    end
-  end
-  local state = redis.call('HGET', producers, field) or ''
-  local newest_attempt, batches = string.sub(state, 1, ATTEMPT), string.sub(state, ATTEMPT + 1)
-  -- A resend comes before the fence, so that a retry gets its answer after a later attempt wrote.
-  local answer
+  local attempt, request, sequence = call.attempt, call.request, call.sequence
+  -- The window comes before the fence, so a retry gets its answer after a later attempt wrote.
   for at = 1, #batches, BATCH do
     if string.sub(batches, at, at + REQUEST - 1) == request then
-      answer = string.sub(batches, at + REQUEST, at + BATCH - 1)
-      break
+      local batch_ms, batch_seq = struct.unpack('>I8I8', batches, at + REQUEST)
+      return {batch_ms, batch_seq}
     end
   end
-  answer = answer or (requests and redis.call('HGET', requests, request))
-  answer = answer or (current and (in_period(current, period) or in_period(previous, period - 1)))
-  if answer then
-    local batch_ms, last_seq = struct.unpack('>I8I8', answer)
-    return {batch_ms, last_seq}
-  end
-  if fence == '1' and below(attempt, newest_attempt) then
+  -- The newest attempt comes first in the state of a Producer.
+  local state = redis.call('HGET', producers, call.field) or ''
+  local older = below(attempt, string.sub(state, 1, ATTEMPT))
+  if older and fence == '1' then
     return refuse('FENCED', 'A later attempt of the Producer already wrote to the Stream')
+  end
+  local first, others = sequence, state
+  if sequence > 0 then
+    for at = 1, #state, WRITTEN do
+      if string.sub(state, at, at + ATTEMPT - 1) == attempt then
+        local lowest, highest, ms, seq = struct.unpack('>I8I8I8I8', state, at + ATTEMPT)
+        if sequence == highest then
+          return {ms, seq}
+        elseif lowest <= sequence and sequence < highest then
+          return false
+        elseif sequence ~= highest + 1 then
+          local range = 'The append has the sequence %.0f, and the Store wrote %.0f to %.0f of its '
+            .. 'Workflow Task attempt'
+          return refuse('OUT_OF_SEQUENCE', string.format(range, sequence, lowest, highest))
+        end
+        first, others = lowest, string.sub(state, 1, at - 1) .. string.sub(state, at + WRITTEN)
+        break
+      end
+    end
   end
 
   local lost = lost_mark(stream, log)
@@ -182,14 +145,17 @@ local function append(call)
   if ms > 2^53 - 1 or last_seq > 2^53 - 1 then
     return refuse('STORE_CORRUPT', 'Stream entry id exceeds the supported range')
   end
-  local later = below(newest_attempt, attempt)
-  if later then
-    newest_attempt = attempt
-  end
   local offsets = struct.pack('>I8I8', ms, last_seq)
-  local batch = request .. offsets
-  local remembered = newest_attempt .. batch .. string.sub(batches, 1, (window - 1) * BATCH)
-  local keys = {log, producers, requests or current, previous}
+  if sequence > 0 then
+    local written = attempt .. struct.pack('>I8I8', first, sequence) .. offsets
+    -- A Store that fences refuses the older attempts, so it needs the values of this one only.
+    if fence == '1' then
+      others = ''
+    end
+    state = older and others .. written or written .. others
+  elseif not older then
+    state = attempt
+  end
   local first_body = ARGV[call.first_record]
   -- The first XADD can still reject a wrong-type log or a stale id. Do it before
   -- updating the metadata, including the mark of a previously lost log.
@@ -203,22 +169,9 @@ local function append(call)
   end
   stream.newest, stream.lost = id(last_seq), lost
   redis.call('HSET', meta, 'newest', stream.newest)
-  redis.call('HSET', producers, field, remembered)
-  -- Core can resend any append of any attempt after a Worker takeover. Only a Store that fences
-  -- forgets the older attempts, because it refuses their new batches anyway.
-  if requests and later and fence == '1' then
-    replace(requests, {request, offsets})
-  elseif requests then
-    redis.call('HSET', requests, request, offsets)
-  elseif tonumber(redis.call('HGET', current, 'p')) ~= period then
-    replace(current, {'p', period, request, offsets})
-  else
-    redis.call('HSET', current, request, offsets)
-  end
-  -- A slot that migrates refuses a script whose keys are only in part on one node.
-  if previous and not redis.call('HGET', previous, 'p') then
-    redis.call('HSET', previous, 'p', period - 1)
-  end
+  redis.call('HSET', producers, call.field, state)
+  batches = request .. offsets .. string.sub(batches, 1, (window_size - 1) * BATCH)
+  redis.call('SET', window, batches)
   -- A resend writes no batch, so only this path starts the Retention again.
   expire_at(meta, keys, expires)
   return {ms, seq}

@@ -7,7 +7,7 @@ use crate::{
     reads::{page, until_blocked, waiting},
     support::{
         Cluster, NoRequestId, Proxy, Redis, append, client, create, describe, keys, read, reason,
-        recent_keys, runtime, tries_keys, workflow,
+        runtime, store_keys,
     },
 };
 use redis::aio::ConnectionLike;
@@ -117,12 +117,6 @@ async fn run_roles(producer: &StreamRuntime, reader: &Arc<StreamRuntime>, blocks
     // A read with no wait, which runs only the script.
     let rest = reader.read_records(&read("s", &first.last_offset)).await;
     assert_eq!(rest, Ok(ReadRecordsResponse::default()));
-    // An append of a Workflow Producer also writes the hash of its request keys.
-    let ours = AppendRecordsRequest {
-        producer: Some(workflow(1)),
-        ..append("s", &[b"b"])
-    };
-    producer.append_no_id(&ours).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -197,18 +191,17 @@ async fn a_user_with_the_documented_access_runs_its_role_on_a_cluster() {
         .await
         .unwrap();
     let [moved_meta, moved_log, moved_producers] = keys(PREFIX, "moves");
-    let [recent_0, recent_1] = recent_keys(PREFIX, "moves", &client("client:test"));
     let migration = Migration::start(&cluster, &moved_meta).await;
-    let tries = tries_keys(&mut migration.source.admin().await, PREFIX, "moves").await;
-    let [tries] = tries.try_into().unwrap();
+    let mut admin = migration.source.admin().await;
+    let tries = store_keys(&mut admin, PREFIX, "moves", "tries").await;
+    let window = store_keys(&mut admin, PREFIX, "moves", "window").await;
     migration
         .move_keys(&[
             &moved_meta,
             &moved_log,
             &moved_producers,
-            &tries,
-            &recent_0,
-            &recent_1,
+            &tries[0],
+            &window[0],
         ])
         .await;
     let second = producer
@@ -234,15 +227,13 @@ async fn a_call_dropped_while_its_user_lacks_a_command_on_one_key_is_not_written
     // This Store loads the script, so each try below is one script call.
     let loads = store(RedisServers::Standalone(redis.url().parse().unwrap()), None);
     // The commands that an append runs on the meta key, the log, the Producers, the newest try of
-    // the Store and the two hashes of a Producer that isn't a Workflow. It runs `TIME` too.
-    let hash = ["+hmget", "+hget", "+hkeys", "+hset", "+hdel", "+pexpireat"];
-    let runs: [&[&str]; 6] = [
+    // the Store and its window. It runs `TIME` too.
+    let runs: [&[&str]; 5] = [
         &["+hmget", "+hset", "+pexpireat"],
         &["+xrange", "+xadd", "+pexpireat"],
         &["+hget", "+hset", "+pexpireat"],
         &["+hget", "+hset", "+pexpireat"],
-        &hash,
-        &hash,
+        &["+get", "+set", "+pexpireat"],
     ];
     let on_keys: Vec<_> = documented(PRODUCER, None)
         .into_iter()
@@ -262,8 +253,8 @@ async fn a_call_dropped_while_its_user_lacks_a_command_on_one_key_is_not_written
         let warm = append(&stream_id, &[b"warm"]);
         loads.append_no_id(&warm).await.unwrap();
         let [meta, log, producers] = keys(PREFIX, &stream_id);
-        let tries = format!("{PREFIX}:{{{stream_id}}}:tries:*");
-        let [recent_0, recent_1] = recent_keys(PREFIX, &stream_id, &client("c"));
+        let [tries, window] =
+            ["tries", "window"].map(|kind| format!("{PREFIX}:{{{stream_id}}}:{kind}:*"));
         let name = format!("u{n}");
         let mut acl = redis::cmd("ACL");
         acl.arg("SETUSER")
@@ -275,10 +266,7 @@ async fn a_call_dropped_while_its_user_lacks_a_command_on_one_key_is_not_written
         if lacked != "+time" {
             acl.arg("+time");
         }
-        for (place, key) in [meta, log, producers, tries, recent_0, recent_1]
-            .iter()
-            .enumerate()
-        {
+        for (place, key) in [meta, log, producers, tries, window].iter().enumerate() {
             let allowed = on_keys.iter().filter(|c| at != Some(place) || *c != lacked);
             let allowed: Vec<_> = allowed.map(String::as_str).collect();
             acl.arg(format!("(~{key} {})", allowed.join(" ")));

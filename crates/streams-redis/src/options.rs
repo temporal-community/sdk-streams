@@ -9,8 +9,7 @@ pub enum Fence {
     /// The Store accepts the write. Every Record has its Producer and attempt, so a reader can
     /// still tell the attempts apart.
     Off,
-    /// The Store refuses the write with `FENCED`. It forgets the request ids of the earlier
-    /// attempts of a Workflow Producer, since it refuses their new batches anyway.
+    /// The Store refuses the write with `FENCED`.
     On,
 }
 
@@ -216,17 +215,15 @@ pub struct RedisStoreOptions {
     pub retention: Duration,
     /// Whether the Store fences. It doesn't by default.
     pub fence: Fence,
-    /// The number of batches of each Producer of a Stream whose request id the Store remembers,
-    /// 16 by default. An append of the same attempt with a remembered request id is a resend. The
-    /// Store also remembers every batch of each attempt of a Workflow Producer, or of its latest
-    /// attempt with [`Fence::On`], and each batch of another Producer for at least its resend time.
+    /// How many of its newest batches on each Stream this Store remembers by their request ids, 16
+    /// by default. An append with a remembered request id writes nothing. A request to Redis has at
+    /// most this many appends.
     pub resend_window: NonZeroUsize,
-    /// How long a call waits for Redis to respond, with all its tries, 5 seconds by default and
-    /// more than zero. The resend time is twice as long.
+    /// How long a call waits for Redis to respond, 5 seconds by default and more than zero.
     pub response_timeout: Duration,
     /// Replicas required before a create or append succeeds. Defaults to `None`.
-    /// A timeout returns `STORE_UNAVAILABLE` after the write. Retry with the same request id
-    /// while the Store remembers it, to avoid another write.
+    /// After a timeout, a create returns `STORE_UNAVAILABLE`, and its caller can retry it with the
+    /// same request id. An append waits, and the Store sends it again itself.
     pub wait: Option<WaitForReplicas>,
     /// Maximum blocking connections, 256 by default. Reads have one pool per node.
     /// Writes that use `WAIT` have a separate pool. Extra reads poll once per second.
@@ -265,7 +262,6 @@ impl Millis {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct BelowOneMs;
 
 impl TryFrom<Duration> for Millis {
@@ -298,7 +294,6 @@ pub(crate) struct Settings {
     pub(crate) retention: Millis,
     pub(crate) fence: Fence,
     pub(crate) resend_window: NonZeroUsize,
-    pub(crate) resend_time: Millis,
     pub(crate) response_timeout: Duration,
     pub(crate) wait: Option<Wait>,
     pub(crate) max_blocking_connections: NonZeroUsize,
@@ -333,20 +328,12 @@ impl TryFrom<RedisStoreOptions> for Settings {
                 timeout,
             })
         });
-        // A call to Redis, with all the tries of its client, ends after `response_timeout`. The
-        // last try can still reach Redis after the call ended, so the Store keeps a request id
-        // for at least twice as long.
-        let resend_time = options.response_timeout.saturating_mul(2);
         Ok(Self {
             servers: options.servers,
             key_prefix: options.key_prefix,
             retention: millis("retention", options.retention)?,
             fence: options.fence,
             resend_window: options.resend_window,
-            resend_time: millis(
-                "response_timeout",
-                resend_time.max(Duration::from_millis(1)),
-            )?,
             response_timeout: options.response_timeout,
             wait: wait.transpose()?,
             max_blocking_connections: options.max_blocking_connections,

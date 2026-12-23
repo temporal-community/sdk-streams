@@ -34,7 +34,7 @@ protos, so you don't need another crate.
 
 The Store takes an append at the call, not at the first poll of its future, so call it inside a
 Tokio runtime. The task that sends the appends of a Stream runs on the runtime of the call that
-started it. If that runtime stops, the appends that wait for the task fail with `STORE_UNAVAILABLE`.
+started it. If that runtime stops, the appends that wait for the task fail with `STORE_CORRUPT`.
 The Store writes the appends to one Stream in the order of the calls, and sends the appends that
 wait in one request. Through an outage it sends an append again with the same request key, so the
 future stays pending until Redis answers. Each try sends only the appends whose futures are still
@@ -49,7 +49,7 @@ try that lands after a later try of the same Store. See
 | `key_prefix` | `temporal-streams` | The prefix of every key |
 | `retention` | 7 days | How long a Stream stays after its create or its last written batch |
 | `fence` | `Fence::Off` | Whether a write of an earlier attempt of a Producer is refused |
-| `resend_window` | 16 | The recent batches of a Producer whose request id the Store remembers |
+| `resend_window` | 16 | How many of its batches on a Stream the Store remembers by request id |
 | `response_timeout` | 5 s | How long a call waits for Redis |
 | `wait` | none | The replicas that each write waits for, with `WAIT`, and for how long |
 | `max_blocking_connections` | 256 | The reads and the writes that can block at a time |
@@ -61,9 +61,9 @@ through the `SSL_CERT_FILE` variable, and the Store can't send a client certific
 Counts must be positive. `retention` and `wait.timeout` must be at least 1 ms.
 `response_timeout` must be positive, and more than 100 ms above `wait.timeout`. A Stream keeps
 its original retention.
-Besides the `resend_window`, the Store remembers every request id of each attempt of a Workflow
-Producer, or only of its latest attempt with `fence`. It remembers each request id of any other
-Producer for at least its resend time, twice `response_timeout`.
+An append with a remembered request id writes nothing. An append of a Workflow also writes nothing
+if the Store wrote its `sequence` before. An append of a client or an Activity that another Store
+sends again is written again.
 See the [operator guide](crates/streams-redis/docs/redis.md) for access, persistence and storage.
 
 A Workflow that reads a Stream reads the same Records again each time it replays, also after a

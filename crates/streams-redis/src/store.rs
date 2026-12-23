@@ -5,18 +5,16 @@ use crate::{
     appends::Queues,
     conn::{Connections, WriteAndWait},
     error::{RedisStoreError, RedisStoreResult},
-    keys::{ProducerDigest, StreamKeys},
+    keys::StreamKeys,
     offset::EntryId,
     options::{Settings, Wait},
     producer::{producer_keys, request_key},
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
         DescribeStreamRequest, DescribeStreamResponse, Producer, ReadRecordsRequest,
-        ReadRecordsResponse, StreamIdConflictPolicy, StreamRecord, producer::Kind,
+        ReadRecordsResponse, StreamIdConflictPolicy, StreamRecord,
     },
-    scripts::{
-        self, Batch, CreateArgs, Created, Existing, Hashes, NoArgs, Page, ReadArgs, ScriptCall,
-    },
+    scripts::{self, Batch, CreateArgs, Created, Existing, NoArgs, Page, ReadArgs, ScriptCall},
 };
 use futures_util::future::BoxFuture;
 use prost::Message;
@@ -88,7 +86,7 @@ impl RedisStore {
             }
         };
         let args = CreateArgs {
-            request: request_key(b"", request_id),
+            request: request_key(request_id),
             retention: self.link.settings.retention,
             existing,
             then: self.link.settings.wait.into(),
@@ -111,34 +109,22 @@ impl RedisStore {
             ));
         }
         let producer = request.producer.as_ref().unwrap_or(&NO_PRODUCER);
-        let (field, attempt, kind) = producer_keys(producer)?;
-        let digest = ProducerDigest::from(field.as_slice());
+        let (field, attempt) = producer_keys(producer)?;
+        // The sender makes the keys itself, so this only refuses an empty Stream id.
+        self.keys(&request.stream_id)?;
         let bodies = request.records.iter().map(|record| {
             let body = record.body.as_ref().ok_or_else(|| {
                 RedisStoreError::Invalid("A Record of the append has no body".to_string())
             })?;
             Ok::<_, RedisStoreError>(body.encode_to_vec())
         });
-        let stream = self.keys(&request.stream_id)?;
-        let hashes = match kind {
-            // After one Worker replaced another, Core can send any append of a Workflow Task again,
-            // so its hash keeps the request keys of every attempt.
-            Kind::Workflow(_) => Hashes::Requests(stream.requests(&digest)),
-            // A client or an Activity can have many appends in flight, and the window can lose
-            // the first ones before the retries of the Store end.
-            Kind::LocalActivity(_)
-            | Kind::WorkflowActivity(_)
-            | Kind::StandaloneActivity(_)
-            | Kind::Client(_) => Hashes::Recent(stream.recent(&digest)),
-        };
         Ok(Batch {
-            request: request_key(&attempt, request_id),
-            period_offset: digest.offset(self.link.settings.resend_time),
+            request: request_key(request_id),
+            sequence: request.sequence,
             producer: producer.encode_to_vec(),
             bodies: bodies.collect::<Result<_, _>>()?,
             field,
             attempt,
-            hashes,
         })
     }
 
@@ -283,7 +269,7 @@ impl StreamStore for RedisStore {
                 RedisStoreError::Unavailable("The runtime of the Store stopped its appends".into())
             })??;
             Ok(AppendRecordsResponse {
-                last_offset: last.offset(),
+                last_offset: last.map_or_else(Vec::new, EntryId::offset),
             })
         })
     }

@@ -3,7 +3,7 @@
 
 use crate::support::{
     MADE, NoRequestId, Proxy, Redis, append, create, describe, free_port, keys, read, reason,
-    runtime, send_raw, snapshot, standalone, tries_keys,
+    runtime, send_raw, snapshot, standalone, store_keys,
 };
 use std::{future::Future, time::Duration};
 use temporalio_streams_redis::{AnyReason, RedisStoreError, StreamError, proto::StreamErrorReason};
@@ -127,7 +127,7 @@ async fn a_bad_try_key_fails_only_the_appends_to_its_stream() {
             .append_no_id(&append(&stream_id, &[b"x"]))
             .await
             .unwrap();
-        let [tries] = tries_keys(&mut admin, "temporal-streams", &stream_id)
+        let [tries] = store_keys(&mut admin, "temporal-streams", &stream_id, "tries")
             .await
             .try_into()
             .unwrap();
@@ -172,13 +172,13 @@ async fn a_try_number_that_a_double_cannot_hold_writes_nothing() {
     let call = redis::parse_redis_value(&proxy.last_script()).unwrap();
     let mut args: Vec<Vec<u8>> = redis::from_redis_value(call).unwrap();
     // `EVALSHA`, the digest and the count of the keys come first, then the keys and `ARGV`. So
-    // `args[3 + keys + 3]` is `ARGV[4]`, the try number.
+    // `args[3 + keys + 2]` is `ARGV[3]`, the try number.
     let keys: usize = String::from_utf8_lossy(&args[2]).parse().unwrap();
-    args[3 + keys + 3] = b"9007199254740992".to_vec();
+    args[3 + keys + 2] = b"9007199254740992".to_vec();
     let mut call = redis::cmd("EVALSHA");
     call.arg(&args[1..]);
     let mut admin = redis.admin().await;
-    let [tries] = tries_keys(&mut admin, "temporal-streams", "s")
+    let [tries] = store_keys(&mut admin, "temporal-streams", "s", "tries")
         .await
         .try_into()
         .unwrap();
