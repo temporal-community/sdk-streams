@@ -135,9 +135,9 @@ pub trait StreamStore: Send + Sync + 'static {
     /// - Batching: A Store can send several waiting calls in one request. It still recognizes a
     ///   repeat of each call by itself, by its request id or its `sequence`, because a replay can
     ///   send the same appends again in other groups.
-    /// - Refusal: Return the refusal for one call, and continue with the calls after it. The
-    ///   `sequence` rule then refuses the later calls of the same Workflow Task attempt to the
-    ///   Stream.
+    /// - Refusal: Return the refusal for one call, and continue with the calls after it. If the
+    ///   Store already wrote a call of the same Workflow Task attempt to the Stream, the
+    ///   `sequence` rule then refuses the later ones.
     /// - Outage: Keep the waiting calls and retry them. Their futures stay pending until the Store
     ///   writes or refuses them. If the Store returned `StoreUnavailable` instead, a later call
     ///   could reach the Stream before an earlier one, so `StreamRuntime::append_records` turns
