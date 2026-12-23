@@ -213,7 +213,8 @@ pub struct RedisStoreOptions {
     /// default and at least 1 ms. The Stream then expires. A Stream keeps the Retention of the
     /// Store that created it.
     pub retention: Duration,
-    /// Whether the Store fences. It doesn't by default.
+    /// Whether the Store fences. It doesn't by default. Give each Store that appends to a Stream
+    /// the same setting, or an append of an earlier Workflow Task attempt can be written twice.
     pub fence: Fence,
     /// How many of its newest batches on each Stream this Store remembers by their request ids, 16
     /// by default. An append with a remembered request id writes nothing. A request to Redis has at

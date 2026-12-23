@@ -175,7 +175,9 @@ The value starts with the newest attempt key, 28 bytes, compared as unsigned byt
 an Activity, that's the whole value.
 
 The value of a Workflow Producer has 60 bytes for each attempt that wrote, the newest attempt first.
-With `fence` it has only the newest attempt, because the Store refuses the earlier ones.
+With `fence` it has only the newest attempt, because the Store refuses the earlier ones. So give
+each Store that appends to a Stream the same `fence` setting. After a Store that fences wrote, a
+Store that doesn't can write an append of an earlier attempt again.
 
 | Field | Bytes |
 |---|---|

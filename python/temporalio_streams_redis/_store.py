@@ -80,7 +80,9 @@ class RedisStreamStore(temporalio.streams.StreamStore):
             fence: Whether the Store refuses a write from an earlier attempt of a
                 Producer, with ``STREAM_ERROR_REASON_FENCED``, once a later
                 attempt of it has written to the Stream. An append that is still
-                in the ``resend_window`` returns its original offset instead.
+                in the ``resend_window`` returns its original offset instead. Give
+                each Store that appends to a Stream the same value, or an append of
+                an earlier Workflow Task attempt can be written twice.
             resend_window: How many of its newest batches on each Stream this
                 Store remembers by their request ids, 16 by default. An append with
                 a remembered request id writes nothing and returns the offset of the
