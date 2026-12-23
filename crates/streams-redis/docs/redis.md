@@ -11,7 +11,7 @@ The scripts in `lua/` define the stored format. An entry id below means Redis `<
   With `noeviction`, memory exhaustion rejects writes across all Streams.
 - Configure persistence. Without AOF or RDB, restart removes all Streams.
   AOF recovery can lose writes within the configured `appendfsync` interval.
-- Keep server clocks synchronized. Expiry, entry ids and the resend time use Redis `TIME`.
+- Keep server clocks synchronized. Expiry and entry ids use Redis `TIME`.
   A primary with a faster clock can expire Streams early. Failover that loses metadata can reuse offsets.
 - Set `maxclients` above the total connection count of all Stores. See [Connections](#connections).
 - Use `rediss://` for TLS with server certificate verification.
@@ -22,10 +22,9 @@ The scripts in `lua/` define the stored format. An entry id below means Redis `<
 
 The Streams of a key prefix are in a fixed number of buckets, the `buckets` option, 64 by default.
 The hash tag of a key holds its prefix and bucket, so the keys of a bucket share one Redis Cluster
-slot, and each prefix has its own hash tags. Each Stream uses three keys, one or two more for each
-Producer, and one for each Store that appended in the last hour, all in its bucket. `<prefix>` is
-`key_prefix`. `<id>` is the Stream id as it is. `<store>` is a random id that each Store takes when
-it starts.
+slot, and each prefix has its own hash tags. Each Stream uses three keys, and two more
+for each Store that appends to it, all in its bucket. `<prefix>` is `key_prefix`. `<id>` is the
+Stream id as it is. `<store>` is a random id that each Store takes when it starts.
 
 `<bucket>` is the first 8 bytes of SHA-256 of the UTF-8 Stream id, as a big-endian number, modulo
 `buckets`. With the default prefix and 64 buckets, the Stream `s` is in bucket 61, and its meta key
@@ -36,9 +35,8 @@ is `temporal-streams:{temporal-streams/61}:s:meta`.
 | `<prefix>:{<prefix>/<bucket>}:<id>:meta` | hash | Stream state |
 | `<prefix>:{<prefix>/<bucket>}:<id>:log` | stream | One entry per Record |
 | `<prefix>:{<prefix>/<bucket>}:<id>:producers` | hash | One field per Producer |
-| `<prefix>:{<prefix>/<bucket>}:<id>:requests:<hex>` | hash | The request keys of a Workflow Producer |
-| `<prefix>:{<prefix>/<bucket>}:<id>:recent:<hex>:<n>` | hash | A period of the resend time of another Producer |
 | `<prefix>:{<prefix>/<bucket>}:<id>:tries:<store>` | hash | The number of the newest try of a Store, in field `n` |
+| `<prefix>:{<prefix>/<bucket>}:<id>:window:<store>` | string | The newest batches that a Store wrote |
 | `<prefix>:{<prefix>/buckets}` | string | The count of buckets of the prefix |
 
 Keys contain no Temporal namespace. Use a separate prefix or Redis deployment for each namespace.
@@ -82,8 +80,8 @@ Values in `:meta` are text except `rid`.
 The Stream retains its original `ret`, even when another Store uses different settings.
 A higher `v` returns `FORMAT_TOO_NEW`.
 
-A request key is the first 16 bytes of SHA-256. Create hashes the request id.
-Append hashes the attempt key followed by the request id. An empty request id gets a random key.
+A request key is the first 16 bytes of SHA-256 of the request id. An empty request id gets a random
+key.
 
 ## Appends
 
@@ -97,14 +95,16 @@ of one call doesn't stop the later calls, so they would be written first.
 
 A request has at least one append, and at most `resend_window` appends, 64 appends and 4 MiB of
 Records, unless its first append alone has more. So when the Store sends a whole request again,
-each append of it is still in the window of its Producer. The script copies the remembered
-batches of the Producer of each append, so its time grows with the appends times the window. The
-cap of 64 keeps a script short.
+each append of it is still in the [window of the Store](#the-window-of-a-store). The script copies
+the window for each append, so its time grows with the appends times the window. The cap of 64 keeps
+a script short.
 
 The script writes the batches of a request in order and answers each append. A refused append,
-such as a `FENCED` one, fails no other append of its request. A Redis error ends the script, and
-the batches before it stay written. If that error is no outage, the Store sends each append of the
-request alone, and the resends of the written ones find their answers.
+such as a `FENCED` one, fails no other append of its request, with one exception. After a refused
+append of a Workflow Task attempt that wrote before, the later appends of that attempt come after a
+missing one, so each of them gets `OUT_OF_SEQUENCE`. A Redis error ends the script, and the batches
+before it stay written. If that error is no outage, the Store sends each append of the request
+alone, and the written ones get their answers from the window.
 
 An outage is a failure that a create or a read reports as `STORE_UNAVAILABLE`, such as a lost
 connection, a missing permission or a `TRYAGAIN`. Through it the Store keeps the appends and sends
@@ -137,9 +137,10 @@ last try of its Store. TCP stops sending a held try long before that, and Linux 
 the order.
 
 The number belongs to the Store, not to the task of a Stream. So it also orders the tries of a task
-that stopped with its runtime. Such a task fails the appends that wait in its queue with
-`STORE_UNAVAILABLE`, also those of callers on other runtimes. Two Stores keep no order between them:
-a late try of a dropped Store can still write after the appends of a new one.
+that stopped with its runtime. Such a task fails the appends that wait in its queue, also those of
+callers on other runtimes. The Store returns `STORE_UNAVAILABLE` for them, and a `StreamRuntime`
+reports that as `STORE_CORRUPT`, because a Store must not give up an append. Two Stores keep no
+order between them: a late try of a dropped Store can still write after the appends of a new one.
 
 ## Log and offsets
 
@@ -160,7 +161,29 @@ Each entry has two fields in this order.
 An offset is `<ms>` followed by `<seq>`, each an unsigned 64-bit big-endian integer.
 Unsigned byte order matches Record order. The Store never trims or changes entries.
 
-## Producers and resends
+## The window of a Store
+
+The window has the newest batches that one Store wrote to the Stream, the newest first. It has
+`resend_window` batches at most, 16 by default. Each uses 32 bytes.
+
+| Field | Bytes |
+|---|---|
+| Request key | 16 |
+| Entry `<ms>` | 8 |
+| Last `<seq>` | 8 |
+
+When the Store or the Redis cluster client sends a request again after a lost response, the script
+finds its batches there. An append with a request key of the window gets the first answer, also
+after a later attempt wrote. It adds no Records and does not extend retention.
+
+Each Store has a separate window, so the script doesn't find a batch that another Store wrote. If
+another Store sends that batch again, the script still knows an append of a Workflow by its
+`sequence`. It writes an append of a client or an Activity a second time.
+
+The window expires `retention` after the last batch of its Store. A Store that sends one request
+again for longer than that can write an append of a client or an Activity twice.
+
+## Producers
 
 Workflow Task retries share a Producer. Tasks after a completed task use another Producer.
 A Local Activity keeps its Activity id and the seq of its first schedule across retries.
@@ -173,45 +196,41 @@ The Redis hash field contains that key unchanged.
    Text uses UTF-8. Numeric ids use eight big-endian bytes.
    Workflow task ids include zero. Zero Activity scheduled event ids are omitted.
 
-The value starts with the newest attempt key, 28 bytes, compared as unsigned bytes.
-Remembered batches follow, newest first. Each uses 32 bytes.
+The value starts with the newest attempt key, 28 bytes, compared as unsigned bytes. For a client or
+an Activity, that's the whole value.
+
+The value of a Workflow Producer has 60 bytes for each attempt that wrote, the newest attempt first.
+With `fence` it has only the newest attempt, because the Store refuses the earlier ones. So give
+each Store that appends to a Stream the same `fence` setting. After a Store that fences wrote, a
+Store that doesn't can write an append of an earlier attempt again.
 
 | Field | Bytes |
 |---|---|
-| Request key | 16 |
-| Entry `<ms>` | 8 |
-| Last `<seq>` | 8 |
+| Attempt key | 28 |
+| First `sequence` | 8 |
+| Highest `sequence` | 8 |
+| Entry `<ms>` of the batch with the highest `sequence` | 8 |
+| Last `<seq>` of that batch | 8 |
 
-A Workflow Producer also has a `:requests:<hex>` hash. `<hex>` is the first 16 bytes of SHA-256
-of its field in `:producers`, in hex. A hash field is a request key, and its value is the last
-16 bytes of a remembered batch. The hash has each batch of each attempt of the Producer.
-After one Worker replaced another, Core can send any append of any attempt again.
-So a window isn't enough for a Workflow Producer.
-With `fence`, a batch of a later attempt replaces what the hash holds, because the Store refuses
-the new batches of the earlier attempts anyway. It keeps the key, because a slot that migrates
-refuses a script that makes a key.
+The `sequence` of an append is its position among the appends of its Workflow Task attempt to the
+Stream. Core sends an append again when it replays a Workflow, also long after the first try and
+from another Worker. So the script checks the `sequence` of an append that isn't in the window.
 
-Any other Producer has two hashes, `:recent:<hex>:0` and `:recent:<hex>:1`, for its resend time.
-The resend time is twice `response_timeout`, 10 seconds by default.
-By Redis `TIME`, each period of the resend time has the hash of its parity.
-The periods of a Producer start at its own offset. The offset is the first 8 bytes of `<hex>`, as
-a big-endian number, modulo the resend time in milliseconds.
-A field `p` has the period. The other fields are as in the hash of a Workflow Producer.
-The Store answers from the hashes of this period and the one before, so it remembers a batch for
-at least one resend time and at most two. The first batch of a period replaces what its hash holds.
-A client or an Activity can have many appends in flight. Past the window, the Store would forget
-an early one before its own retries of it end.
+| The append | Answer |
+|---|---|
+| The attempt has no values yet | The script writes it. |
+| Its `sequence` is one more than the highest | The script writes it. |
+| Its `sequence` is the highest | Success, with the offset of that batch |
+| Its `sequence` is from the first to below the highest | Success, with no offset |
+| Any other `sequence` | `OUT_OF_SEQUENCE` |
 
-An append checks expiry, then resend state, then fencing.
-A remembered resend returns the original offset even after a later attempt writes.
-It adds no Records and does not extend retention.
+So the written batches of an attempt have no gap. The first one can have a `sequence` above 1, for
+example after a Workflow reset.
 
-The writing Store keeps its configured `resend_window`, which defaults to 16 batches per Producer.
-A forgotten request can write again. This also applies when the Redis cluster client retries a lost response.
+An append checks expiry, then the window, then fencing, then the `sequence`.
 The stored attempt only increases, with fencing enabled or disabled.
 Producer fields remain until Stream expiry. Their count is not bounded.
 Each Workflow Task that writes adds producer state, even within the same run.
-The hashes of a Producer expire `retention` after the last batch of that Producer.
 
 A create checks expiry before its request key and conflict policy.
 The original request returns `created = true`. Another request with `USE_EXISTING` returns false.
@@ -224,25 +243,16 @@ Actual costs depend on ids, payloads and Redis configuration.
 
 | Data | Approximate cost |
 |---|---|
-| Producer with one remembered batch | 220 bytes |
-| Producer with the default resend window | 780 bytes |
-| Hash of a Workflow Producer with N batches | 170 + 40 × N bytes |
-| Two hashes of another Producer with N batches | 340 + 40 × N bytes |
+| Workflow Producer with one attempt | 210 bytes |
+| Each further attempt of a Workflow Producer | 64 bytes |
+| Any other Producer | 175 bytes |
+| Window of a Store with 16 batches | 730 bytes |
 | 100-byte Record alone in a batch | 220 bytes |
 | 100-byte Record in a batch of 100 | 120 bytes |
 
-A hash with more batches than `hash-max-listpack-entries` takes about 57 bytes per batch.
-That setting is 128 on Redis 7 and 512 on Redis 8.
-
-An append rewrites its Producer value and updates key expiry.
-With the default window, one 100-byte Record adds about 1,440 bytes to AOF and replication.
-A batch of 100 such Records adds about 21,200 bytes.
-An append of a Workflow Producer adds about 300 bytes for its hash, and of another Producer about
-440 bytes for its two hashes. Another Producer keeps the batches of up to two resend times, which
-is 20 seconds by default.
-The first batch of a period replaces what its hash held two periods before. The script deletes up
-to 1,000 fields per call, about 1 ms per 1,000 batches deleted. The offsets spread these replaces
-of the Producers over the resend time.
+An append rewrites the value of its Producer and the window of its Store, and updates key expiry.
+With the default window, one 100-byte Record adds about 1,820 bytes to AOF and replication.
+A batch of 100 such Records adds about 21,640 bytes.
 
 ## Reads and expiry
 
@@ -261,7 +271,7 @@ Redis supplies the remaining retention time so the client clock need not match i
 
 Create starts retention. Only an append that writes a new batch restarts it.
 Reads, resends and creates of an existing Stream keep the expiry.
-`:log` and `:producers` expire together. The hashes of a Producer never expire after them.
+`:log` and `:producers` expire together. The window of a Store never expires after them.
 `:meta` remains for another 30 days.
 During that period all calls, including create, return `EXPIRED`.
 After metadata expires, reads return `NOT_FOUND` and create can reuse the id.
@@ -274,7 +284,7 @@ The next append records the lost offset in `lost` and writes after it.
 Reads at or above `lost` can continue.
 This detects a lost log. It does not detect arbitrary entry deletion.
 
-Loss of `:producers`, `:meta`, a hash of a Producer or `<prefix>:{<prefix>/buckets}` is not
+Loss of `:producers`, `:meta`, the window of a Store or `<prefix>:{<prefix>/buckets}` is not
 detected.
 Without the count, a Store with another `buckets` can record its own and look for each Stream in
 another bucket.
@@ -297,7 +307,7 @@ and expiry unchanged. Only the try key of the Store has its new number and expir
 `tests/store/acl.rs` checks these exact command lists.
 
 - A Producer creates and appends. Its user needs the keys `~<prefix>:*` and the commands
-  `+evalsha +script|load +time +hmget +hget +hset +hkeys +hdel +pexpireat +xadd +xrange +set`. With
+  `+evalsha +script|load +time +hmget +hget +hset +get +set +pexpireat +xadd +xrange`. With
   the `wait` option it also needs `+wait`.
 - A Reader reads and describes. Its user needs the keys `%R~<prefix>:*` and the commands
   `+evalsha_ro +script|load +time +hmget +xrange +get`. A read that waits also needs `+xread`.
@@ -315,16 +325,12 @@ Use separate credentials and key prefixes for applications that must not share S
 
 Every script declares all its keys. During migration, a script with only some keys present returns `TRYAGAIN`.
 This includes the first append of a Stream and a read before its first Record exists.
-It also includes the first append of a new Producer to a Stream with Records, since the hashes of
-that Producer don't exist yet. Each Workflow Task and each Activity is a new Producer. The first
-append of a Store to a Stream, or its first one after an idle hour, waits in the same way, since
+It also includes the first append of a Store to a Stream, or its first one after an idle hour, since
 the key of its try number doesn't exist yet.
 A read returns `STORE_UNAVAILABLE` until migration permits it. An append waits, and the later
 appends to its Stream wait behind it. The rejected script writes nothing.
-Keep migrations short, since no new Producer or Store can append to a Stream of the bucket until
-then.
-A Producer whose keys all exist on one node can still append, unless an append of a new Producer
-to the same Stream waits before it or shares its request.
+Keep migrations short, since no new Store can append to a Stream of the bucket until then.
+A Store whose keys all exist on one node can still append.
 Until a Store has found the count of buckets, each of its calls first reads or writes
 `<prefix>:{<prefix>/buckets}`. While the shard of that key is down, a new Store can't serve a
 Stream on any shard.

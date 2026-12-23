@@ -2,10 +2,13 @@
 //! outage.
 
 use crate::support::{
-    NoRequestId, Proxy, Redis, Rng, append, client, create, keys, read, recent_keys, record,
-    requests_key, runtime, seeds, send_raw, standalone, tries_keys, workflow,
+    NoRequestId, Proxy, Redis, Rng, append, client, create, keys, read, reason, record, runtime,
+    seeds, send_raw, standalone, store_keys, workflow, workflow_append,
 };
-use futures_util::FutureExt;
+use futures_util::{
+    FutureExt,
+    future::{BoxFuture, join_all},
+};
 use std::{
     collections::{BTreeMap, HashMap},
     num::NonZeroUsize,
@@ -13,10 +16,10 @@ use std::{
     time::Duration,
 };
 use temporalio_streams_redis::{
-    Fence, StreamRuntime,
+    AppendError, AppendReason, Fence, StreamRuntime,
+    attempt::{attempt_key, producer_key},
     proto::{
-        ActivityAttempt, AppendRecordsRequest, Producer, StandaloneActivityProducer,
-        StreamErrorReason, producer::Kind,
+        AppendRecordsRequest, AppendRecordsResponse, Producer, StreamErrorReason, producer::Kind,
     },
 };
 
@@ -49,7 +52,7 @@ async fn a_stream_has_each_kept_call_once_in_the_order_of_the_calls() {
         options.resend_window = NonZeroUsize::new(1 + rng.below(3)).unwrap();
         let store = runtime(options);
         store.create_no_id(&create("s")).await.unwrap();
-        let producers = [client("c0"), client("c1"), workflow(1), workflow(2)];
+        let producers = ["c0", "c1", "c2"].map(client);
         let count = 2 + rng.below(30);
         let calls: Vec<_> = (0..count)
             .map(|at| {
@@ -129,9 +132,9 @@ async fn the_calls_that_wait_go_out_in_one_request() {
     proxy.until_scripts(held + 1).await;
     let calls = [
         by(client("c1"), b"a"),
-        by(workflow(1), b"b"),
+        workflow_append(1, 1, b"b"),
         by(client("c2"), b"c"),
-        by(workflow(1), b"d"),
+        workflow_append(1, 2, b"d"),
     ];
     let answers: Vec<_> = calls
         .iter()
@@ -353,6 +356,9 @@ async fn a_late_try_of_a_sender_that_stopped_writes_nothing() {
     });
     proxy.until_scripts(held + 1).await;
     let late = proxy.last_script();
+    // A call of this runtime waits behind the try, in the queue of the sender that stops.
+    let waits = by(client("c"), b"waits");
+    let waits = store.append_records(&waits, "");
     stop.send(()).unwrap();
     tokio::task::spawn_blocking(|| first.join().unwrap())
         .await
@@ -365,6 +371,7 @@ async fn a_late_try_of_a_sender_that_stopped_writes_nothing() {
     proxy.up();
     proxy.pass(usize::MAX);
     store.append_no_id(&by(client("c"), b"b")).await.unwrap();
+    assert_eq!(reason(waits.await), StreamErrorReason::StoreCorrupt);
     let reply = send_raw(redis.port, &late).await;
     assert!(late_try(&reply), "{reply:?}");
     let data: Vec<_> = records(&store, "s").await;
@@ -382,7 +389,7 @@ async fn a_store_behind_the_newest_try_of_its_id_passes_it_after_one_refused_try
     store.create_no_id(&create("s")).await.unwrap();
     store.append_no_id(&append("s", &[b"a"])).await.unwrap();
     let mut admin = redis.admin().await;
-    let [tries] = tries_keys(&mut admin, PREFIX, "s")
+    let [tries] = store_keys(&mut admin, PREFIX, "s", "tries")
         .await
         .try_into()
         .unwrap();
@@ -391,10 +398,7 @@ async fn a_store_behind_the_newest_try_of_its_id_passes_it_after_one_refused_try
     went_on.arg(&tries).arg("n").arg(newest);
     let _: () = went_on.query_async(&mut admin).await.unwrap();
     let scripts = proxy.scripts();
-    let next = append("s", &[b"b"]);
-    let appended = store.append_no_id(&next);
-    let appended = tokio::time::timeout(Duration::from_secs(10), appended).await;
-    appended.unwrap().unwrap();
+    store.append_no_id(&append("s", &[b"b"])).await.unwrap();
     assert_eq!(proxy.scripts(), scripts + 2);
     let mut number = redis::cmd("HGET");
     number.arg(&tries).arg("n");
@@ -420,143 +424,322 @@ fn read_try(script: &[u8], marks: &[Vec<u8>]) -> (u64, Vec<usize>) {
         place.map(|place| (place, at))
     });
     let found: BTreeMap<_, _> = found.collect();
-    (number(3 + keys + 3), found.into_values().collect())
+    (number(3 + keys + 2), found.into_values().collect())
 }
 
-/// The Stream as the rule of the tries gives it: a try runs only when no try with a higher number
-/// ran before it, and it writes each call that it holds and no try wrote yet.
-#[derive(Default)]
-struct Tried {
-    newest: u64,
-    written: Vec<usize>,
+/// An append of the property test. Its mark is its only Record.
+struct Append {
+    mark: Vec<u8>,
+    request: AppendRecordsRequest,
+    request_id: String,
 }
 
-impl Tried {
-    /// Returns whether the try runs, and writes its calls when it does.
-    fn run(&mut self, number: u64, holds: &[usize]) -> bool {
-        if number < self.newest {
-            return false;
-        }
-        self.newest = number;
-        for at in holds {
-            if !self.written.contains(at) {
-                self.written.push(*at);
-            }
-        }
-        true
+impl Append {
+    fn is_after(&self, other: &Append) -> bool {
+        self.of_attempt(other) && self.request.sequence > other.request.sequence
+    }
+
+    /// Returns whether both are appends of one Workflow Task attempt.
+    fn of_attempt(&self, other: &Append) -> bool {
+        self.request.sequence > 0 && self.request.producer == other.request.producer
     }
 }
 
-// Each round holds the next try at the proxy, and Redis runs it, never gets it, or loses its reply.
-// Before that, callers leave and the test sends earlier tries again, as a network that held them.
+/// Returns the appends of two clients, of two attempts of a Workflow Task, and of a run that starts
+/// with a reset. An attempt can miss some, because the limits of the Worker refused them.
+fn appends(rng: &mut Rng) -> Vec<Append> {
+    let mut reset = workflow(1);
+    if let Some(Kind::Workflow(of)) = &mut reset.kind {
+        of.run_id = "reset".to_string();
+    }
+    // The first appends of the run after a reset have their results in History.
+    let mut attempts = [
+        (workflow(1), 0),
+        (workflow(2), 0),
+        (reset, rng.pick(&[1, 2, 3])),
+    ];
+    let append = |at: usize| {
+        let mark = format!("<{at}>").into_bytes();
+        let (producer, sequence, request_id) = match rng.below(5) {
+            writer @ 0..3 => {
+                let (producer, sequence) = &mut attempts[writer];
+                *sequence += if rng.chance(10) { 2 } else { 1 };
+                let request_id = format!("{writer}/{sequence}");
+                (producer.clone(), *sequence, request_id)
+            }
+            // The Store makes a request key for an append with no request id.
+            writer => (client(&format!("c{writer}")), 0, String::new()),
+        };
+        Append {
+            request: AppendRecordsRequest {
+                sequence,
+                ..by(producer, &mark)
+            },
+            mark,
+            request_id,
+        }
+    };
+    (0..24).map(append).collect()
+}
+
+/// A call of an append, by the place of the append and the number of the call. A replay makes
+/// another call of the same append.
+type CallOf = (usize, usize);
+
+/// The Stream as the contract gives it. It has each append one time, and it has no missing append
+/// between two of a Workflow Task attempt.
+struct Model<'a> {
+    appends: &'a [Append],
+    /// The newest try of each Store that ran.
+    newest: [u64; 2],
+    written: Vec<CallOf>,
+}
+
+/// What the model says about a call.
+#[derive(Clone, Copy, Debug)]
+enum Outcome {
+    /// The answer has the offset of the append.
+    Offset,
+    /// The answer has the offset of the append, or none.
+    OffsetOrNone,
+    OutOfSequence,
+}
+
+impl Model<'_> {
+    /// Runs a try of a Store, and returns the outcome of each call that it holds. A try that comes
+    /// after a later one of its Store doesn't run.
+    fn run(&mut self, store: usize, number: u64, holds: &[CallOf]) -> Option<Vec<Outcome>> {
+        if number < self.newest[store] {
+            return None;
+        }
+        self.newest[store] = number;
+        Some(holds.iter().map(|&call| self.append(call)).collect())
+    }
+
+    fn append(&mut self, call: CallOf) -> Outcome {
+        let append = &self.appends[call.0];
+        let mut others = self.written.iter().map(|(at, _)| &self.appends[*at]);
+        if let Some((_, by)) = self.written.iter().find(|(at, _)| *at == call.0) {
+            // The Store that sends its own request again has the first answer of it. For another
+            // call it knows only the offset of the last append of the attempt.
+            let last = !others.any(|other| other.is_after(append));
+            return match last || *by == call.1 {
+                true => Outcome::Offset,
+                false => Outcome::OffsetOrNone,
+            };
+        }
+        let of_attempt = others.filter(|other| other.of_attempt(append));
+        let highest = of_attempt.map(|other| other.request.sequence).max();
+        if highest.is_some_and(|highest| append.request.sequence != highest + 1) {
+            return Outcome::OutOfSequence;
+        }
+        self.written.push(call);
+        Outcome::Offset
+    }
+}
+
+/// A try of a Store that the test holds or held at the proxy.
+#[derive(Clone)]
+struct Try {
+    number: u64,
+    holds: Vec<CallOf>,
+    script: Vec<u8>,
+}
+
+type Answer<'a> = BoxFuture<'a, Result<AppendRecordsResponse, AppendError>>;
+
+/// The calls of one Store that wait, and its tries.
+#[derive(Default)]
+struct Line<'a> {
+    /// The number of the call of each append that waits, and its answer.
+    waiting: BTreeMap<usize, (usize, Answer<'a>)>,
+    sent: Vec<Try>,
+    held: Option<Try>,
+    /// The script calls that reached the proxy.
+    seen: usize,
+    /// Whether the proxy loses the reply of the try that it holds.
+    loses_reply: bool,
+}
+
+// Two Stores write to one Stream, as the Workers do that a run moves between. The test holds each
+// try at the proxy of its Store. Then Redis runs the try, never gets it, or loses its reply. Before
+// that, callers leave, a Worker replays an attempt, and Redis gets earlier tries again, as from a
+// network that held them.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Redis"]
-async fn a_try_runs_only_before_every_later_try_of_its_store() {
+async fn a_stream_has_each_append_once_with_none_missing_between_two_of_an_attempt() {
     let redis = Redis::start(&[]);
-    for seed in seeds(8) {
-        let mut rng = Rng::new(seed);
-        // A seed can end while the proxy would still lose the next reply, so each has its own.
-        let proxy = Proxy::start(redis.port).await;
-        let prefix = format!("tries-{seed}");
-        let mut options = standalone(proxy.url());
-        options.key_prefix = prefix.parse().unwrap();
-        let store = runtime(options);
-        store.create_no_id(&create("s")).await.unwrap();
-        store.append_no_id(&append("s", &[b"warm"])).await.unwrap();
-        let producers = [client("c0"), client("c1"), workflow(1)];
-        let marks: Vec<_> = (0..16)
-            .map(|at| format!("<{seed}.{at}>").into_bytes())
-            .collect();
-        let calls: Vec<_> = marks
-            .iter()
-            .map(|mark| by(rng.pick(&producers), mark))
-            .collect();
-        let (mut waiting, mut made) = (BTreeMap::new(), 0);
-        let (mut tried, mut gone) = (Tried::default(), Vec::new());
-        let mut sent: Vec<(u64, Vec<usize>, Vec<u8>)> = Vec::new();
-        let mut seen = proxy.scripts();
-        proxy.pass(seen);
-        let mut lose_reply = false;
-        loop {
-            while made < calls.len() && (waiting.is_empty() || rng.chance(30)) {
-                waiting.insert(made, store.append_records(&calls[made], ""));
-                made += 1;
+    // A Store pauses after each lost try, so the seeds run at the same time.
+    let seeds = seeds(20).into_iter();
+    join_all(seeds.map(|seed| write_and_replay(&redis, seed))).await;
+}
+
+/// Runs the property test for one seed, on a Stream that no other seed uses.
+async fn write_and_replay(redis: &Redis, seed: u64) {
+    let mut rng = Rng::new(seed);
+    let window = NonZeroUsize::new(1 + rng.below(4)).unwrap();
+    let options = |url: String| {
+        let mut options = standalone(url);
+        options.key_prefix = format!("tries-{seed}").parse().unwrap();
+        options.resend_window = window;
+        // Only the test ends a try that it holds.
+        options.response_timeout = Duration::from_secs(600);
+        options
+    };
+    let direct = runtime(options(redis.url()));
+    direct.create_no_id(&create("s")).await.unwrap();
+    // Redis has the script after this call, so each try below is one script call.
+    direct.append_no_id(&append("s", &[b"warm"])).await.unwrap();
+    // A seed can end while a proxy would still lose the next reply, so each has its own.
+    let proxies = [
+        Proxy::start(redis.port).await,
+        Proxy::start(redis.port).await,
+    ];
+    let stores = [0, 1].map(|at: usize| runtime(options(proxies[at].url())));
+    for proxy in &proxies {
+        proxy.pass(0);
+    }
+
+    let appends = appends(&mut rng);
+    let marks: Vec<_> = appends.iter().map(|append| append.mark.clone()).collect();
+    let mut model = Model {
+        appends: &appends,
+        newest: [0; 2],
+        written: Vec::new(),
+    };
+    let mut lines = [Line::default(), Line::default()];
+    let (mut made, mut calls) = (0, 0);
+    let mut answers = Vec::new();
+    loop {
+        for (line, proxy) in lines.iter_mut().zip(&proxies) {
+            if line.held.is_some() || line.waiting.is_empty() {
+                continue;
             }
-            if waiting.is_empty() {
-                break;
-            }
-            seen += 1;
-            proxy.until_scripts(seen).await;
+            line.seen += 1;
+            proxy.until_scripts(line.seen).await;
             let script = proxy.last_script();
             let (number, holds) = read_try(&script, &marks);
-            // The callers in `gone` left while the try before waited at the proxy, so the Store
-            // built this one after.
-            let earlier = sent.last().map_or(0, |(earlier, ..)| *earlier);
-            assert!(
-                number > earlier,
-                "seed {seed}: try {number} after try {earlier}"
-            );
-            let held = holds.iter().find(|at| gone.contains(*at));
-            assert_eq!(held, None, "seed {seed}: try {number}");
-            sent.push((number, holds.clone(), script));
-            while rng.chance(40) {
-                let (number, holds, script) = &sent[rng.below(sent.len())];
-                let reply = send_raw(redis.port, script).await;
-                assert_eq!(
-                    !late_try(&reply),
-                    tried.run(*number, holds),
-                    "seed {seed}: {reply:?}"
-                );
-            }
-            // The last caller stays, so its answer comes after every try that Redis got.
-            let left = waiting.keys().copied().filter(|&at| at + 1 < calls.len());
-            let left: Vec<_> = left.filter(|_| rng.chance(20)).collect();
-            for at in left {
-                waiting.remove(&at);
-                gone.push(at);
-            }
-            // The proxy checks this flag when the next try comes, so it's set before this one goes.
-            let lost = !lose_reply && rng.chance(30);
-            if !lost {
-                assert!(tried.run(number, &holds), "seed {seed}");
-            }
-            let answered = !lost && !lose_reply;
-            lose_reply = rng.chance(25);
-            if lose_reply {
-                proxy.lose_next_reply();
-            }
-            match lost {
-                true => {
-                    let refused = proxy.refused();
-                    proxy.down();
-                    proxy.until_refused(refused + 1).await;
-                    proxy.up();
+            let earlier = line.sent.last().map_or(0, |sent| sent.number);
+            assert!(number > earlier, "seed {seed}: {number} after {earlier}");
+            // The Store built the try after the last callers left, so each call has its caller.
+            let holds = holds.iter().map(|at| (*at, line.waiting[at].0)).collect();
+            let held = Try {
+                number,
+                holds,
+                script,
+            };
+            line.sent.push(held.clone());
+            line.held = Some(held);
+        }
+
+        for line in &mut lines {
+            line.waiting.retain(|_, _| !rng.chance(10));
+        }
+        let mut call = |at: usize, store: usize| {
+            let append = &appends[at];
+            let answer = stores[store].append_records(&append.request, &append.request_id);
+            calls += 1;
+            (calls, answer.boxed())
+        };
+        if made > 0 && rng.chance(20) {
+            // The replay sends each append from the first one with no result in History.
+            let first = rng.below(made);
+            let to = rng.below(2);
+            for at in (first..made).filter(|&at| appends[at].of_attempt(&appends[first])) {
+                // The Worker that had the run can still wait for its calls.
+                if rng.chance(70) {
+                    lines[1 - to].waiting.remove(&at);
                 }
-                false => proxy.pass(seen),
-            }
-            if answered {
-                for at in &holds {
-                    if let Some(answer) = waiting.remove(at) {
-                        answer.await.unwrap();
-                    }
-                }
+                lines[to].waiting.insert(at, call(at, to));
             }
         }
-        let direct = {
-            let mut options = standalone(redis.url());
-            options.key_prefix = prefix.parse().unwrap();
-            runtime(options)
+        let idle = lines
+            .iter()
+            .all(|line| line.held.is_none() && line.waiting.is_empty());
+        for _ in 0..usize::from(idle) + rng.below(3) {
+            if made < appends.len() {
+                let to = rng.below(2);
+                lines[to].waiting.insert(made, call(made, to));
+                made += 1;
+            }
+        }
+
+        while rng.chance(30) {
+            let store = rng.below(2);
+            if !lines[store].sent.is_empty() {
+                let Try {
+                    number,
+                    holds,
+                    script,
+                } = rng.pick(&lines[store].sent);
+                let reply = send_raw(redis.port, &script).await;
+                let ran = model.run(store, number, &holds).is_some();
+                assert_eq!(!late_try(&reply), ran, "seed {seed}: {reply:?}");
+            }
+        }
+
+        let held = [0, 1].into_iter().filter(|&at| lines[at].held.is_some());
+        let held: Vec<_> = held.collect();
+        if held.is_empty() {
+            if made == appends.len() && lines.iter().all(|line| line.waiting.is_empty()) {
+                break;
+            }
+            continue;
+        }
+        let store = rng.pick(&held);
+        let (line, proxy) = (&mut lines[store], &proxies[store]);
+        let Try { number, holds, .. } = line.held.take().unwrap();
+        // The proxy checks this flag when the next try comes, so it's set before this one goes.
+        let loses_reply = std::mem::replace(&mut line.loses_reply, rng.chance(25));
+        if line.loses_reply {
+            proxy.lose_next_reply();
+        }
+        if !loses_reply && rng.chance(30) {
+            let refused = proxy.refused();
+            proxy.down();
+            proxy.until_refused(refused + 1).await;
+            proxy.up();
+            continue;
+        }
+        let outcomes = model.run(store, number, &holds).unwrap();
+        let replies = proxy.replies();
+        proxy.pass(line.seen);
+        proxy.until_replies(replies + 1).await;
+        if loses_reply {
+            continue;
+        }
+        for ((at, number), outcome) in holds.into_iter().zip(outcomes) {
+            // A replay can have made another call of the append since.
+            if line
+                .waiting
+                .get(&at)
+                .is_some_and(|(call, _)| *call == number)
+            {
+                let (_, answer) = line.waiting.remove(&at).unwrap();
+                answers.push((at, outcome, answer.await));
+            }
+        }
+    }
+
+    let records = records(&direct, "s").await;
+    let data: Vec<_> = records.iter().map(|(data, _)| data.clone()).collect();
+    let written = model.written.iter().map(|(at, _)| marks[*at].clone());
+    let written: Vec<_> = std::iter::once(b"warm".to_vec()).chain(written).collect();
+    assert_eq!(data, written, "seed {seed}");
+    let offsets: HashMap<_, _> = records.into_iter().collect();
+    for (at, outcome, answer) in answers {
+        let answer = answer.map(|answer| answer.last_offset);
+        let offset = offsets.get(&marks[at]);
+        let right = match (outcome, &answer) {
+            (Outcome::OutOfSequence, Err(error)) => error.reason == AppendReason::OutOfSequence,
+            (Outcome::Offset, Ok(last)) => Some(last) == offset,
+            (Outcome::OffsetOrNone, Ok(last)) => last.is_empty() || Some(last) == offset,
+            _ => false,
         };
-        let data: Vec<_> = records(&direct, "s").await;
-        let data: Vec<_> = data.into_iter().map(|(data, _)| data).collect();
         assert!(
-            tried.written.is_sorted(),
-            "seed {seed}: {:?}",
-            tried.written
+            right,
+            "seed {seed}, append {at}: {outcome:?}, {answer:?}, {offset:?}"
         );
-        let wanted = tried.written.iter().map(|&at| marks[at].clone());
-        let wanted: Vec<_> = std::iter::once(b"warm".to_vec()).chain(wanted).collect();
-        assert_eq!(data, wanted, "seed {seed}");
     }
 }
 
@@ -603,17 +786,22 @@ async fn a_refused_call_fails_no_other_call_of_its_request() {
     let redis = Redis::start(&[]);
     let mut admin = redis.admin().await;
     let proxy = Proxy::start(redis.port).await;
-    // A hash of the wrong type fails the whole script after the first call wrote. Then each call
-    // goes alone, and the resend of the first call writes nothing.
-    let mut broken = workflow(1);
-    if let Some(Kind::Workflow(of)) = &mut broken.kind {
+    // A broken state of a Producer fails the whole script after the first call wrote. Then each
+    // call goes alone, and the resend of the first call writes nothing.
+    let mut broken = workflow_append(1, 1, b"refused");
+    let producer = broken.producer.as_mut().unwrap();
+    if let Some(Kind::Workflow(of)) = &mut producer.kind {
         of.workflow_id = "broken".to_string();
     }
-    let mut set = redis::cmd("SET");
-    set.arg(requests_key("broken", "s", &broken)).arg("x");
+    // The state ends after the attempt.
+    let mut set = redis::cmd("HSET");
+    set.arg(&keys("broken", "s")[2]);
+    set.arg(producer_key(producer));
+    set.arg(&attempt_key(producer.kind.as_ref()));
     let _: () = set.query_async(&mut admin).await.unwrap();
+    let fenced = workflow_append(1, 1, b"refused");
     for (prefix, middle, refusal, requests) in [
-        ("fenced", workflow(1), StreamErrorReason::Fenced, 1),
+        ("fenced", fenced, StreamErrorReason::Fenced, 1),
         ("broken", broken, StreamErrorReason::StoreCorrupt, 4),
     ] {
         let mut options = standalone(proxy.url());
@@ -621,25 +809,21 @@ async fn a_refused_call_fails_no_other_call_of_its_request() {
         options.fence = Fence::On;
         let store = runtime(options);
         store.create_no_id(&create("s")).await.unwrap();
-        let later = by(workflow(2), b"w");
+        let later = workflow_append(2, 1, b"w");
         store.append_records(&later, "w").await.unwrap();
         let held = proxy.scripts();
         proxy.pass(held);
         let first = by(client("c0"), b"first");
         let first = store.append_records(&first, "");
         proxy.until_scripts(held + 1).await;
-        let calls = [
-            by(client("c1"), b"a"),
-            by(middle, b"refused"),
-            by(client("c2"), b"b"),
-        ];
+        let calls = [by(client("c1"), b"a"), middle, by(client("c2"), b"b")];
         let answers: Vec<_> = calls
             .iter()
             .map(|call| store.append_records(call, ""))
             .collect();
         proxy.pass(usize::MAX);
         first.await.unwrap();
-        let answers = futures_util::future::join_all(answers).await;
+        let answers = join_all(answers).await;
         assert_eq!(proxy.scripts(), held + 1 + requests, "{prefix}");
         let reasons: Vec<_> = answers
             .iter()
@@ -692,64 +876,4 @@ async fn calls_through_an_outage_answer_in_order_and_write_once() {
         .map(|(_, offset)| offset.clone())
         .collect();
     assert_eq!(offsets, written);
-}
-
-#[tokio::test]
-#[ignore = "needs Redis"]
-async fn a_resend_of_a_whole_request_stays_in_the_window_of_its_producer() {
-    let redis = Redis::start(&[]);
-    let mut admin = redis.admin().await;
-    let proxy = Proxy::start(redis.port).await;
-    let mut options = standalone(proxy.url());
-    options.resend_window = NonZeroUsize::new(2).unwrap();
-    let store = runtime(options);
-    let activity = Producer {
-        kind: Some(Kind::StandaloneActivity(StandaloneActivityProducer {
-            namespace: "default".to_string(),
-            activity_id: "a".to_string(),
-            run_id: "r".to_string(),
-            attempt: Some(ActivityAttempt {
-                attempt_scheduled_time: Some(Default::default()),
-                attempt: 1,
-            }),
-        })),
-    };
-    store.create_no_id(&create("s")).await.unwrap();
-    store.append_no_id(&append("s", &[b"warm"])).await.unwrap();
-    let held = proxy.scripts();
-    proxy.pass(held);
-    let calls: Vec<_> = (0..6)
-        .map(|at| by(activity.clone(), format!("{at}").as_bytes()))
-        .collect();
-    let first = store.append_records(&calls[0], "r0");
-    proxy.until_scripts(held + 1).await;
-    let ids: Vec<_> = (1..6).map(|at| format!("r{at}")).collect();
-    let rest: Vec<_> = calls[1..]
-        .iter()
-        .zip(&ids)
-        .map(|(call, id)| store.append_records(call, id))
-        .collect();
-    // The second request is written and its reply is lost. Its resend waits at the proxy until
-    // the resend time of the Producer ends, so only the window can answer it.
-    proxy.lose_next_reply();
-    proxy.pass(held + 2);
-    proxy.until_scripts(held + 3).await;
-    let recent = recent_keys(PREFIX, "s", &activity);
-    let _: i64 = redis::cmd("DEL")
-        .arg(&recent)
-        .query_async(&mut admin)
-        .await
-        .unwrap();
-    proxy.pass(usize::MAX);
-    first.await.unwrap();
-    for answer in rest {
-        answer.await.unwrap();
-    }
-    let [_, log, _] = keys(PREFIX, "s");
-    let length: usize = redis::cmd("XLEN")
-        .arg(log)
-        .query_async(&mut admin)
-        .await
-        .unwrap();
-    assert_eq!(length, 1 + calls.len());
 }

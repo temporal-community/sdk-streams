@@ -32,11 +32,12 @@ const LAST_PAUSE: Duration = Duration::from_secs(1);
 // Redis runs no other command while it runs a script, so a request holds a few MB at most.
 const REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
-// The script copies the remembered batches of the Producer of each call, so its time grows with
-// the calls of a request times the window.
+// The script copies the window for each call, so its time grows with the calls of a request times
+// the window.
 const REQUEST_CALLS: usize = 64;
 
-pub(crate) type Answer = Result<EntryId, AppendError>;
+/// The id of the last Record of a batch, if the Store knows it, or why the append failed.
+pub(crate) type Answer = Result<Option<EntryId>, AppendError>;
 
 /// A call that waits for its request, and where its answer goes.
 struct Waiting {
@@ -108,7 +109,7 @@ pub(crate) struct Queues {
 /// The tries of the appends of a Store. The script refuses a try that reaches Redis after a later
 /// try of the same Store, so a call that a lost try held can't land after a later call.
 struct Tries {
-    // Random, since two Stores with one id refuse each other's tries.
+    // Random, since two Stores with one id refuse each other's tries and share a window.
     store: u128,
     last: AtomicU64,
 }
@@ -225,8 +226,8 @@ impl Sender {
         let Some(queue) = streams.get_mut(&self.stream_id) else {
             return Vec::new();
         };
-        // A resend of a whole request after a lost answer then stays in the window of each
-        // Producer, also of one that isn't a Workflow Producer and is past its resend time.
+        // A request has at most `resend_window` calls, so the window of the Store has each batch
+        // of a request that it sends again.
         let calls = next_request(&mut queue.waiting, self.link.settings.resend_window);
         if calls.is_empty() {
             streams.remove(&self.stream_id);
@@ -276,15 +277,16 @@ impl Request<'_> {
         }
         let batches: Vec<_> = at.iter().map(|&at| &self.calls[at].batch).collect();
         let (keys, settings) = (self.keys, self.settings);
-        let tries = keys.tries(self.tries.store);
-        let mut script_keys = vec![keys.meta(), keys.log(), keys.producers(), tries];
-        for batch in &batches {
-            script_keys.extend_from_slice(batch.hashes.keys());
-        }
+        let script_keys = [
+            keys.meta(),
+            keys.log(),
+            keys.producers(),
+            keys.tries(self.tries.store),
+            keys.window(self.tries.store),
+        ];
         let args = AppendArgs {
             fence: settings.fence,
             window: settings.resend_window,
-            resend_time: settings.resend_time,
             try_number: self.tries.next(),
             batches,
         };
@@ -427,7 +429,7 @@ impl Sender {
                 Ok(answers) => {
                     for (call, answer) in calls.into_iter().zip(answers) {
                         let answer = match answer {
-                            Appended::Last(id) => Ok(id),
+                            Appended::Written(last) => Ok(last),
                             Appended::Refused(error) => Err(RedisStoreError::from(error).into()),
                         };
                         // The caller may drop its future after the request went out.
@@ -489,7 +491,7 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{error::tests::reply, scripts::Hashes};
+    use crate::error::tests::reply;
 
     #[test]
     fn a_try_number_is_above_each_earlier_one_and_each_number_passed() {
@@ -561,9 +563,8 @@ mod tests {
                     field: Vec::new(),
                     attempt: Default::default(),
                     request: [id; 16],
+                    sequence: 0,
                     producer: Vec::new(),
-                    period_offset: 0,
-                    hashes: Hashes::Requests(String::new()),
                     bodies: vec![vec![0; bytes]],
                 };
                 let (call, caller) = Waiting::new(batch);

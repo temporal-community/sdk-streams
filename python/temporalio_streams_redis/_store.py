@@ -87,18 +87,16 @@ class RedisStreamStore(temporalio.streams.StreamStore):
                 Stream is deleted.
             fence: Whether the Store refuses a write from an earlier attempt of a
                 Producer, with ``STREAM_ERROR_REASON_FENCED``, once a later
-                attempt of it has written to the Stream. A remembered resend
-                still returns its original offset. A Store that fences forgets
-                the request ids of the earlier attempts of a Workflow Producer.
-            resend_window: The number of batches of each Producer of a Stream
-                whose request id the Store remembers, 16 by default. An append of
-                the same attempt with a remembered request id writes nothing and
-                returns the offset of the first write. The Store also remembers
-                every batch of each attempt of a Workflow Producer, or of its latest
-                attempt with ``fence``, and each batch of any other Producer for at
-                least twice ``response_timeout``.
-            response_timeout: How long a call waits for Redis to respond, with all
-                its tries, 5 seconds by default.
+                attempt of it has written to the Stream. An append that is still
+                in the ``resend_window`` returns its original offset instead. Give
+                each Store that appends to a Stream the same value, or an append of
+                an earlier Workflow Task attempt can be written twice.
+            resend_window: How many of its newest batches on each Stream this
+                Store remembers by their request ids, 16 by default. An append with
+                a remembered request id writes nothing and returns the offset of the
+                first write. A request to Redis has at most this many appends.
+            response_timeout: How long a call waits for Redis to respond, 5 seconds
+                by default.
             wait_replicas: The number of replicas that must have a write before
                 its call succeeds, with the Redis command ``WAIT``. By default a
                 write waits for none, and a failover can lose it.

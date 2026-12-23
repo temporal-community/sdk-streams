@@ -9,17 +9,17 @@ local TOMBSTONE = 30 * 24 * 60 * 60 * 1000
 
 -- Redis authorizes each command as it runs, also with separate ACL selectors. A script checks a
 -- command before the first write that must not stand without it.
-local function require_access(cmd, ...)
+local function require_write(cmd, ...)
   if not redis.acl_check_cmd(cmd, ...) then
     error('ACL failure in script: the user lacks permission for command ' .. cmd)
   end
 end
 
 local function check_expiry(meta, keys, at)
-  require_access('HSET', meta, 'exp', at)
-  require_access('PEXPIREAT', meta, at + TOMBSTONE)
+  require_write('HSET', meta, 'exp', at)
+  require_write('PEXPIREAT', meta, at + TOMBSTONE)
   for _, key in ipairs(keys) do
-    require_access('PEXPIREAT', key, at)
+    require_write('PEXPIREAT', key, at)
   end
 end
 

@@ -20,7 +20,6 @@ use std::{
 use temporalio_streams_redis::{
     AppendError, CreateError, RedisServers, RedisStore, RedisStoreOptions, StreamError,
     StreamRuntime,
-    attempt::producer_key,
     proto::{
         AppendRecord, AppendRecordsRequest, AppendRecordsResponse, ClientProducer,
         CreateStreamRequest, CreateStreamResponse, DescribeStreamRequest, Payload, Producer,
@@ -254,7 +253,11 @@ impl NoRequestId for StreamRuntime {
         &self,
         request: &AppendRecordsRequest,
     ) -> Result<AppendRecordsResponse, AppendError> {
-        self.append_records(request, "").await
+        // The Store sends an append again through an outage, so without this limit a test waits
+        // forever on an outage that it doesn't expect.
+        let appended = self.append_records(request, "");
+        let appended = tokio::time::timeout(Duration::from_secs(60), appended).await;
+        appended.expect("the append got no answer")
     }
 }
 
@@ -274,60 +277,18 @@ pub(crate) fn keys(prefix: &str, stream_id: &str) -> [String; 3] {
     ["meta", "log", "producers"].map(|part| format!("{}:{part}", base(prefix, stream_id)))
 }
 
-/// Returns the digest of a Producer that the keys of its hashes have, as `docs/redis.md` gives it.
-fn digest(producer: &Producer) -> String {
-    let digest = Sha256::digest(producer_key(producer).unwrap());
-    digest[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// Returns the keys of the newest tries of the Stores that appended to a Stream.
-pub(crate) async fn tries_keys(
+/// Returns the keys of one kind, `tries` or `window`, of the Stores that appended to a Stream.
+pub(crate) async fn store_keys(
     admin: &mut impl ConnectionLike,
     prefix: &str,
     stream_id: &str,
+    kind: &str,
 ) -> Vec<String> {
-    let pattern = format!("{}:tries:*", base(prefix, stream_id));
+    let pattern = format!("{}:{kind}:*", base(prefix, stream_id));
+    // On a cluster, `KEYS` asks each primary.
     let keys = redis::cmd("KEYS").arg(pattern).query_async(admin).await;
     keys.unwrap()
 }
-
-/// Returns the key of the hash of the request keys of a Workflow Producer.
-pub(crate) fn requests_key(prefix: &str, stream_id: &str, producer: &Producer) -> String {
-    format!("{}:requests:{}", base(prefix, stream_id), digest(producer))
-}
-
-/// Returns the two keys of the resend time of any other Producer.
-pub(crate) fn recent_keys(prefix: &str, stream_id: &str, producer: &Producer) -> [String; 2] {
-    let recent = format!("{}:recent:{}", base(prefix, stream_id), digest(producer));
-    [0, 1].map(|parity| format!("{recent}:{parity}"))
-}
-
-/// Returns where the periods of a Producer start within the resend time, in ms.
-pub(crate) fn period_offset(producer: &Producer, resend_time: u64) -> u64 {
-    let digest = Sha256::digest(producer_key(producer).unwrap());
-    u64::from_be_bytes(digest[..8].try_into().unwrap()) % resend_time
-}
-
-/// Returns the period of the newer hash of a Producer's resend time.
-pub(crate) async fn period(admin: &mut impl ConnectionLike, recent: &[String; 2]) -> u64 {
-    let mut periods: Vec<u64> = Vec::new();
-    for key in recent {
-        let held: u64 = redis::cmd("HGET")
-            .arg(key)
-            .arg("p")
-            .query_async(admin)
-            .await
-            .unwrap();
-        periods.push(held);
-    }
-    periods.into_iter().max().unwrap()
-}
-
-/// A hash and its expiry.
-type Hash = (BTreeMap<Vec<u8>, Vec<u8>>, i64);
 
 /// What the keys of a Stream hold and when they expire, so a test can show that a call changed
 /// nothing. A hash is in the order of its fields, since Redis keeps no order of them.
@@ -337,8 +298,8 @@ pub(crate) struct Snapshot {
     producers: BTreeMap<Vec<u8>, Vec<u8>>,
     log: redis::Value,
     expiries: [i64; 3],
-    /// The hashes of the Producers, by key.
-    hashes: BTreeMap<String, Hash>,
+    /// The window of each Store and its expiry, by key.
+    windows: BTreeMap<String, (Vec<u8>, i64)>,
 }
 
 pub(crate) async fn snapshot(
@@ -357,27 +318,18 @@ pub(crate) async fn snapshot(
         pipe.cmd("PEXPIRETIME").arg(key);
     }
     let (meta, producers, log, a, b, c) = pipe.query_async(admin).await.unwrap();
-    let mut hashes = BTreeMap::new();
-    // On a cluster, `KEYS` asks each primary.
-    for kind in ["requests", "recent"] {
-        let pattern = format!("{}:{kind}:*", base(prefix, stream_id));
-        let names: Vec<String> = redis::cmd("KEYS")
-            .arg(pattern)
-            .query_async(admin)
-            .await
-            .unwrap();
-        for name in names {
-            let mut pipe = redis::pipe();
-            pipe.cmd("HGETALL").arg(&name).cmd("PEXPIRETIME").arg(&name);
-            hashes.insert(name, pipe.query_async(admin).await.unwrap());
-        }
+    let mut windows = BTreeMap::new();
+    for key in store_keys(admin, prefix, stream_id, "window").await {
+        let mut pipe = redis::pipe();
+        pipe.cmd("GET").arg(&key).cmd("PEXPIRETIME").arg(&key);
+        windows.insert(key, pipe.query_async(admin).await.unwrap());
     }
     Snapshot {
         meta,
         producers,
         log,
         expiries: [a, b, c],
-        hashes,
+        windows,
     }
 }
 
@@ -394,6 +346,19 @@ pub(crate) fn client(id: &str) -> Producer {
             namespace: "default".to_string(),
             id: id.to_string(),
         })),
+    }
+}
+
+/// Returns the append of one Record at the place `sequence` of a Workflow Task attempt.
+pub(crate) fn workflow_append(
+    started_event_id: i64,
+    sequence: i64,
+    data: &[u8],
+) -> AppendRecordsRequest {
+    AppendRecordsRequest {
+        producer: Some(workflow(started_event_id)),
+        sequence,
+        ..append("s", &[data])
     }
 }
 
@@ -439,6 +404,7 @@ pub(crate) fn append(stream_id: &str, records: &[&[u8]]) -> AppendRecordsRequest
         stream_id: stream_id.to_string(),
         producer: Some(client("client:test")),
         records: records.iter().map(|data| record(data)).collect(),
+        sequence: 0,
     }
 }
 
@@ -521,6 +487,8 @@ struct Hooks {
     refused: watch::Sender<usize>,
     /// The number of relayed connections that ended.
     closed: watch::Sender<usize>,
+    /// The number of replies that came from Redis, also those that a proxy lost.
+    replies: watch::Sender<usize>,
 }
 
 /// Whether the proxies relay to Redis, or close every connection as a server that is down does.
@@ -540,6 +508,7 @@ impl Default for Hooks {
             server: watch::Sender::new(Server::Up),
             refused: watch::Sender::new(0),
             closed: watch::Sender::new(0),
+            replies: watch::Sender::new(0),
         }
     }
 }
@@ -638,6 +607,17 @@ impl Proxy {
             reached.is_ok(),
             "the proxy refused fewer than {count} connections"
         );
+    }
+
+    pub(crate) fn replies(&self) -> usize {
+        *self.hooks.replies.borrow()
+    }
+
+    pub(crate) async fn until_replies(&self, count: usize) {
+        let mut replies = self.hooks.replies.subscribe();
+        let reached = replies.wait_for(|replies| *replies >= count);
+        let reached = tokio::time::timeout(Duration::from_secs(20), reached).await;
+        assert!(reached.is_ok(), "Redis sent fewer than {count} replies");
     }
 
     pub(crate) async fn until_closed(&self, count: usize) {
@@ -743,6 +723,7 @@ async fn relay(
     let replies = async {
         let mut chunk = [0; 16 * 1024];
         while let Ok(read @ 1..) = from_server.read(&mut chunk).await {
+            hooks.replies.send_modify(|replies| *replies += 1);
             // The reply shows that Redis ran the script. Both sockets close when this ends.
             if cut.load(Ordering::SeqCst) || to_client.write_all(&chunk[..read]).await.is_err() {
                 break;
