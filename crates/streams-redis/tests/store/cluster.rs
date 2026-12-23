@@ -6,14 +6,13 @@ use crate::{
     reads::{page, until_blocked, waiting},
     support::{
         Cluster, NoRequestId, Redis, Rng, append, base, bucket, create, describe, keys, read,
-        reason, runtime, seeds, standalone, store_keys, workflow, workflow_append,
+        reason, runtime, seeds, standalone, store_keys, workflow_append,
     },
 };
 use futures_util::FutureExt;
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use temporalio_streams_redis::{
-    AnyReason, CreateReason, RedisServers, RedisStoreOptions,
-    proto::{AppendRecordsRequest, StreamErrorReason},
+    AnyReason, CreateReason, RedisServers, RedisStoreOptions, proto::StreamErrorReason,
 };
 
 const PREFIX: &str = "temporal-streams";
@@ -91,7 +90,7 @@ async fn the_streams_of_a_bucket_share_a_slot_and_buckets_and_prefixes_spread() 
     let store = runtime(cluster.options());
     let node = &cluster.nodes[0];
     let mut admin = cluster.admin().await;
-    // Two Streams of one bucket, each with the keys of a client and of a Workflow Producer.
+    // Two Streams of one bucket, each with every kind of key.
     let ids = (0..).map(|n| format!("pair-{n}"));
     let pair: Vec<_> = ids
         .filter(|id| bucket(id) == bucket("pair-0"))
@@ -100,20 +99,15 @@ async fn the_streams_of_a_bucket_share_a_slot_and_buckets_and_prefixes_spread() 
     let mut slots = BTreeSet::new();
     for id in &pair {
         store.create_no_id(&create(id)).await.unwrap();
-        store.append_no_id(&append(id, &[b"c"])).await.unwrap();
-        let by_workflow = AppendRecordsRequest {
-            producer: Some(workflow(1)),
-            ..append(id, &[b"w"])
-        };
-        store.append_no_id(&by_workflow).await.unwrap();
+        store.append_no_id(&append(id, &[b"a"])).await.unwrap();
         let pattern = format!("{}:*", base(PREFIX, id));
         let written: Vec<String> = redis::cmd("KEYS")
             .arg(pattern)
             .query_async(&mut admin)
             .await
             .unwrap();
-        // The meta key, the log, the Producers, the try number and a hash of each Producer.
-        assert!(written.len() >= 6, "{written:?}");
+        // The meta key, the log, the Producers, the try number and the window of the Store.
+        assert_eq!(written.len(), 5, "{written:?}");
         for key in &written {
             slots.insert(slot_of(node, key).await);
         }

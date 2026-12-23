@@ -68,17 +68,19 @@ fn each_script_calls_the_commands_that_the_docs_list() {
         include_str!("../../lua/read.lua"),
         include_str!("../../lua/describe.lua"),
     ];
-    // The Store sends these itself, to run a script, to load one that Redis lacks, and to check
-    // the count of buckets.
-    let sent = |command: &String| {
-        command.starts_with("+evalsha")
-            || ["+script|load", "+get", "+set"].contains(&command.as_str())
-    };
-    for (role, scripts) in [(PRODUCER, &writes[..]), (READER, &reads[..])] {
+    // The Store sends these itself, to run a script and to load one that Redis lacks.
+    let sent = |command: &String| command.starts_with("+evalsha") || command == "+script|load";
+    // It also sends one command itself to check the count of buckets.
+    for (role, scripts, count) in [
+        (PRODUCER, &writes[..], "+set"),
+        (READER, &reads[..], "+get"),
+    ] {
         let listed = documented(role, None).into_iter().filter(|c| !sent(c));
         let listed: BTreeSet<String> = listed.collect();
-        let called: BTreeSet<String> = scripts.iter().flat_map(|script| called(script)).collect();
-        assert_eq!(listed, called, "{role}");
+        let mut needed: BTreeSet<String> =
+            scripts.iter().flat_map(|script| called(script)).collect();
+        needed.insert(count.to_string());
+        assert_eq!(listed, needed, "{role}");
     }
 }
 
@@ -241,7 +243,7 @@ async fn a_call_dropped_while_its_user_lacks_a_command_on_one_key_is_not_written
     ];
     let on_keys: Vec<_> = documented(PRODUCER, None)
         .into_iter()
-        .filter(|c| !["+evalsha", "+script|load", "+time", "+set"].contains(&c.as_str()))
+        .filter(|c| !["+evalsha", "+script|load", "+time"].contains(&c.as_str()))
         .collect();
     let run: BTreeSet<_> = runs
         .iter()
@@ -266,8 +268,9 @@ async fn a_call_dropped_while_its_user_lacks_a_command_on_one_key_is_not_written
             .arg("reset")
             .arg("on")
             .arg(">pw");
+        acl.arg("~*").arg("+evalsha");
         // An append sends the count of buckets with `SET` before its script.
-        acl.arg("~*").arg("+evalsha").arg("+set");
+        acl.arg(format!("(~{PREFIX}:{{{PREFIX}/buckets}} +set)"));
         if lacked != "+time" {
             acl.arg("+time");
         }

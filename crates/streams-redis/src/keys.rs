@@ -89,6 +89,10 @@ mod tests {
         let p = "p".parse().unwrap();
         let keys = StreamKeys::new(&p, one, "s");
         assert_eq!(keys.tries(0xab), format!("p:{{p/0}}:s:tries:{:032x}", 0xab));
+        assert_eq!(
+            keys.window(0xab),
+            format!("p:{{p/0}}:s:window:{:032x}", 0xab)
+        );
         assert_eq!(keys.slot(), 14467);
         assert_eq!(
             buckets_key(&prefix),
