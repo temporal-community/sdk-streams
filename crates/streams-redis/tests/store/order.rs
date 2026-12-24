@@ -444,7 +444,7 @@ impl Append {
 }
 
 /// Returns the appends of two clients, of two attempts of a Workflow Task, and of a run that starts
-/// with a reset. An attempt can miss some, because the limits of the Worker refused them.
+/// with a reset. An attempt can miss some, so that the Store gets an append after a missing one.
 fn appends(rng: &mut Rng) -> Vec<Append> {
     let mut reset = workflow(1);
     if let Some(Kind::Workflow(of)) = &mut reset.kind {
