@@ -3,14 +3,15 @@
 use crate::{
     reads::until_blocked,
     support::{
-        MADE, NoRequestId, Redis, append, create, describe, keys, read, reason, runtime,
-        standalone, store_keys,
+        MADE, NoRequestId, Redis, append, create, describe, keys, read, reason, record, runtime,
+        standalone, store_keys, workflow_append,
     },
 };
 use redis::aio::MultiplexedConnection;
 use std::{collections::BTreeMap, time::Duration};
 use temporalio_streams_redis::proto::{
-    CreateStreamRequest, ReadRecordsResponse, StreamErrorReason, StreamIdConflictPolicy,
+    AppendRecordsRequest, CreateStreamRequest, ReadRecordsResponse, StreamErrorReason,
+    StreamIdConflictPolicy,
 };
 
 /// How long the meta key stays after its Stream expired, in ms.
@@ -43,6 +44,8 @@ async fn each_append_starts_the_retention_again_and_that_of_the_window_of_its_st
     enum Call {
         Create,
         Append,
+        /// An append of two Records of a Workflow Task attempt, from this position.
+        Workflow(i64),
         Resend,
         RetryCreate,
         UseExisting,
@@ -87,6 +90,9 @@ async fn each_append_starts_the_retention_again_and_that_of_the_window_of_its_st
             (Call::Read, 1),
             (Call::Describe, 1),
             (Call::Append, 0),
+            (Call::Workflow(1), 1),
+            // The Stream has the first Record of this append, so the Store writes only the second.
+            (Call::Workflow(2), 0),
         ] {
             let store = &stores[via];
             let context = format!("case {case}, {call:?}");
@@ -106,6 +112,15 @@ async fn each_append_starts_the_retention_again_and_that_of_the_window_of_its_st
                         .append_records(&append("s", &[b"x", b"y"]), &request_id)
                         .await
                         .unwrap();
+                    true
+                }
+                Call::Workflow(sequence) => {
+                    let request = AppendRecordsRequest {
+                        sequence,
+                        records: vec![record(b"x"), record(b"y")],
+                        ..workflow_append(1, 0, b"")
+                    };
+                    store.append_no_id(&request).await.unwrap();
                     true
                 }
                 Call::Resend => {
@@ -151,7 +166,7 @@ async fn each_append_starts_the_retention_again_and_that_of_the_window_of_its_st
             // A key that the Stream doesn't have yet gets its expiry with its first write.
             let mut others = expiries[1..].iter().filter(|at| **at != -2);
             assert!(others.all(|at| *at == exp), "{expiries:?}, {context}");
-            if matches!(call, Call::Append) {
+            if matches!(call, Call::Append | Call::Workflow(_)) {
                 windows.insert(via, exp);
             }
             let mut expiries: Vec<i64> = Vec::new();
