@@ -75,9 +75,10 @@ type AttemptKey = [u8; ATTEMPT_KEY_LEN];
 
 /// What a Stream has of one attempt of a Workflow Producer.
 struct Written {
+    /// The positions of the first and the last Record.
     first: i64,
-    highest: i64,
-    /// The answer of the batch with the highest `sequence`.
+    last: i64,
+    /// The answer of the batch that ends at the last position.
     answer: AppendRecordsResponse,
 }
 
@@ -140,7 +141,7 @@ enum Expected {
     Unchanged(Answer),
     /// The answer, of a call that writes.
     Written(Answer),
-    /// A batch that the Store writes, at offsets that only the Store knows.
+    /// A batch with Records that the Store writes, at offsets that only the Store knows.
     NewBatch,
 }
 
@@ -342,8 +343,8 @@ impl<C: ConnectionLike> Run<C> {
         append
     }
 
-    /// Returns the next `sequence` of the attempt, one that a replay sends again, or one after a
-    /// missing append.
+    /// Returns the next position of the attempt, one that a replay sends again, or one after a
+    /// missing Record.
     fn next_sequence(&mut self, stream_id: &str, producer: &Producer) -> i64 {
         if !is_workflow(producer) {
             return 0;
@@ -352,17 +353,17 @@ impl<C: ConnectionLike> Run<C> {
             sent.stream_id == stream_id && sent.producer.as_ref() == Some(producer)
         };
         let sent = self.sent.iter().rev().find(|(sent, _)| of_attempt(sent));
-        let sent = sent.map_or(0, |(sent, _)| sent.sequence);
+        let sent = sent.map_or(0, |(sent, _)| last_position(sent));
         let (writer, attempt) = writer_of(producer);
         let writer = self.known[stream_id].writers.get(&writer);
         let written = writer.and_then(|writer| writer.written.get(&attempt));
-        let highest = written.map_or(0, |written| written.highest);
+        let last = written.map_or(0, |written| written.last);
         match self.rng.below(100) {
             // The calls that wait together don't have their answers yet.
             0..35 => sent + 1,
-            35..65 => highest + 1,
-            65..90 => self.rng.pick(&Vec::from_iter(1..=highest + 1)),
-            _ => highest + 2,
+            35..65 => last + 1,
+            65..90 => self.rng.pick(&Vec::from_iter(1..=last + 1)),
+            _ => last + 2,
         }
     }
 
@@ -480,16 +481,16 @@ impl<C: ConnectionLike> Run<C> {
                 if fences && newest_attempt.is_some_and(|newest| attempt < newest) {
                     return refused(StreamErrorReason::Fenced);
                 }
-                let sequence = request.sequence;
+                let (first, last) = (request.sequence, last_position(request));
                 if let Some(written) = writer.and_then(|w| w.written.get(&attempt)) {
-                    if sequence == written.highest {
+                    if first < written.first || first > written.last + 1 {
+                        return refused(StreamErrorReason::OutOfSequence);
+                    }
+                    if last == written.last {
                         return repeated(written.answer.clone());
                     }
-                    if (written.first..written.highest).contains(&sequence) {
+                    if last < written.last {
                         return repeated(AppendRecordsResponse::default());
-                    }
-                    if sequence != written.highest + 1 {
-                        return refused(StreamErrorReason::OutOfSequence);
                     }
                 }
                 Expected::NewBatch
@@ -551,7 +552,7 @@ impl<C: ConnectionLike> Run<C> {
         }
     }
 
-    /// Checks the answer of a batch that a Store had to write, and records the batch.
+    /// Checks the answer of a batch that a Store had to write, and records what it wrote.
     fn accept(&mut self, call: &Call, via: usize, answer: Answer, context: &str) {
         let (Call::Append(request, request_id), Answer::Appended(appended)) = (call, &answer)
         else {
@@ -559,32 +560,35 @@ impl<C: ConnectionLike> Run<C> {
         };
         let known = self.known.get_mut(&request.stream_id).unwrap();
         let producer = request.producer.as_ref().unwrap();
+        let (writer, attempt) = writer_of(producer);
+        let writer = known.writers.entry(writer).or_default();
+        let written = writer.written.get(&attempt);
+        let repeated = written.map_or(0, |w| w.last + 1 - request.sequence);
+        let new = &request.records[usize::try_from(repeated).unwrap()..];
         let last = &appended.last_offset;
         assert_eq!(last.len(), 16, "{context}");
         // The ids of a batch have one `<ms>` and go up by one in `<seq>`.
         let last_seq = u64::from_be_bytes(last[8..].try_into().unwrap());
-        let first_seq = last_seq + 1 - u64::try_from(request.records.len()).unwrap();
+        let first_seq = last_seq + 1 - u64::try_from(new.len()).unwrap();
         let first = [&last[..8], &first_seq.to_be_bytes()[..]].concat();
-        assert!(first > known.newest(), "{context}");
-        for (seq, record) in (first_seq..).zip(&request.records) {
+        let newest = known.records.last();
+        assert!(newest.is_none_or(|r| first > r.offset), "{context}");
+        for (seq, record) in (first_seq..).zip(new) {
             known.records.push(StreamRecord {
                 producer: Some(producer.clone()),
                 body: record.body.clone(),
                 offset: [&last[..8], &seq.to_be_bytes()[..]].concat(),
             });
         }
-        let (writer, attempt) = writer_of(producer);
-        let writer = known.writers.entry(writer).or_default();
         writer.newest_attempt = writer.newest_attempt.max(Some(attempt));
         if is_workflow(producer) {
-            let sequence = request.sequence;
-            let first = writer.written.get(&attempt).map_or(sequence, |w| w.first);
+            let first = written.map_or(request.sequence, |w| w.first);
             if self.stores[via].fence == Fence::On {
                 writer.written.clear();
             }
             let written = Written {
                 first,
-                highest: sequence,
+                last: last_position(request),
                 answer: appended.clone(),
             };
             writer.written.insert(attempt, written);
@@ -680,6 +684,11 @@ fn writer_of(producer: &Producer) -> (WriterId, AttemptKey) {
         _ => {}
     }
     ((kind, ids), attempt_key(producer.kind.as_ref()))
+}
+
+/// Returns the position of the last Record of an append in its Workflow Task attempt.
+fn last_position(request: &AppendRecordsRequest) -> i64 {
+    request.sequence + request.records.len() as i64 - 1
 }
 
 fn is_workflow(producer: &Producer) -> bool {

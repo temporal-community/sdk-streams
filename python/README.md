@@ -72,9 +72,9 @@ namespace its own `key_prefix`. A Stream keeps the `retention` of the Store that
 `buckets` is fixed for a key prefix. The first Store that creates or appends records it in Redis.
 A Store with another count fails its creates, reads and describes with `STORE_UNAVAILABLE`, and its
 appends wait.
-An append with a remembered request id writes nothing. An append of a Workflow also writes nothing
-if the Store wrote its `sequence` before. An append of a client or an Activity that another Store
-sends again is written again.
+An append with a remembered request id writes nothing. An append of a Workflow writes only the
+Records that the Store didn't write before for its Workflow Task attempt. An append of a client or
+an Activity that another Store sends again is written again.
 `crates/streams-redis/docs/redis.md` describes what the Store keeps in Redis, and the access that
 its Redis user needs.
 

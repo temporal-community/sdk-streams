@@ -100,11 +100,11 @@ the window for each append, so its time grows with the appends times the window.
 a script short.
 
 The script writes the batches of a request in order and answers each append. A refused append,
-such as a `FENCED` one, fails no other append of its request, with one exception. After a refused
-append of a Workflow Task attempt that wrote before, the later appends of that attempt come after a
-missing one, so each of them gets `OUT_OF_SEQUENCE`. A Redis error ends the script, and the batches
-before it stay written. If that error is no outage, the Store sends each append of the request
-alone, and the written ones get their answers from the window.
+such as a `FENCED` one, fails no other append of its request, with one exception. The refused append
+can have Records after the last written one of its Workflow Task attempt. A later append of that
+attempt that starts after them leaves a gap, so the script refuses it too. A Redis error ends the
+script, and the batches before it stay written. If that error is no outage, the Store sends each
+append of the request alone, and the written ones get their answers from the window.
 
 An outage is a failure that a create or a read reports as `STORE_UNAVAILABLE`, such as a lost
 connection, a missing permission or a `TRYAGAIN`. Through it the Store keeps the appends and sends
@@ -177,8 +177,8 @@ finds its batches there. An append with a request key of the window gets the fir
 after a later attempt wrote. It adds no Records and does not extend retention.
 
 Each Store has a separate window, so the script doesn't find a batch that another Store wrote. If
-another Store sends that batch again, the script still knows an append of a Workflow by its
-`sequence`. It writes an append of a client or an Activity a second time.
+another Store sends that batch again, the script still knows the Records of a Workflow by their
+positions. It writes an append of a client or an Activity a second time.
 
 The window expires `retention` after the last batch of its Store. A Store that sends one request
 again for longer than that can write an append of a client or an Activity twice.
@@ -207,25 +207,29 @@ Store that doesn't can write an append of an earlier attempt again.
 | Field | Bytes |
 |---|---|
 | Attempt key | 28 |
-| First `sequence` | 8 |
-| Highest `sequence` | 8 |
-| Entry `<ms>` of the batch with the highest `sequence` | 8 |
-| Last `<seq>` of that batch | 8 |
+| First written position | 8 |
+| Last written position | 8 |
+| Entry `<ms>` of the Record at the last position | 8 |
+| Entry `<seq>` of that Record | 8 |
 
-The `sequence` of an append is its position among the appends of its Workflow Task attempt to the
-Stream. Core sends an append again when it replays a Workflow, also long after the first try and
-from another Worker. So the script checks the `sequence` of an append that isn't in the window.
+The Records that one Workflow Task attempt appends to a Stream have the positions 1, 2, 3 and so
+on. The `sequence` of an append is the position of its first Record.
 
-| The append | Answer |
+Core sends Records again when it replays a Workflow, also long after the first try and from another
+Worker, and it can group them in other appends. So the script checks the positions of an append that
+isn't in the window. For example, the script wrote Records 1 to 3 of an attempt. Then it gets one of
+these appends.
+
+| The append has | The script |
 |---|---|
-| The attempt has no values yet | The script writes it. |
-| Its `sequence` is one more than the highest | The script writes it. |
-| Its `sequence` is the highest | Success, with the offset of that batch |
-| Its `sequence` is from the first to below the highest | Success, with no offset |
-| Any other `sequence` | `OUT_OF_SEQUENCE` |
+| Records 4 to 5 | Writes both. |
+| Records 2 to 5 | Writes only 4 and 5. |
+| Records 2 to 3 | Writes nothing, and returns success with the offset of Record 3. |
+| Records 1 to 2 | Writes nothing, and returns success with no offset. |
+| Records 5 to 6 | Returns `OUT_OF_SEQUENCE`, because Record 4 is missing. |
 
-So the written batches of an attempt have no gap. The first one can have a `sequence` above 1, for
-example after a Workflow reset.
+The first Record that the script writes for an attempt can have a position above 1, for example
+after a Workflow reset. An append that starts before that Record gets `OUT_OF_SEQUENCE`.
 
 An append checks expiry, then the window, then fencing, then the `sequence`.
 The stored attempt only increases, with fencing enabled or disabled.

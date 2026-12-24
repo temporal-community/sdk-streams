@@ -66,9 +66,9 @@ its original retention.
 `buckets` is fixed for a key prefix. The first Store that creates or appends records it in Redis.
 A Store with another count fails its creates, reads and describes with `STORE_UNAVAILABLE`, and its
 appends wait. See [Buckets](crates/streams-redis/docs/redis.md#buckets) to pick it.
-An append with a remembered request id writes nothing. An append of a Workflow also writes nothing
-if the Store wrote its `sequence` before. An append of a client or an Activity that another Store
-sends again is written again.
+An append with a remembered request id writes nothing. An append of a Workflow writes only the
+Records that the Store didn't write before for its Workflow Task attempt. An append of a client or
+an Activity that another Store sends again is written again.
 See the [operator guide](crates/streams-redis/docs/redis.md) for access, persistence and storage.
 
 A Workflow that reads a Stream reads the same Records again each time it replays, also after a
