@@ -220,8 +220,7 @@ class Calls:
             # With few values, an attempt often sends its next append, a repeat, or an append
             # that is out of sequence.
             batch.sequence = rng.randrange(1, 5)
-        # A caller sends each request id once. Only the Redis Store remembers one, for the
-        # requests that it sends again.
+        # Only the Redis Store remembers a request id, so each append has a new one.
         request_id = rng.choice(["", f"r{rng.getrandbits(64)}"])
         # A repeat has other Records than the first append, since a Store compares none.
         for _ in range(1 + rng.randrange(3)):
