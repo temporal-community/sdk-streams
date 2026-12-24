@@ -75,7 +75,7 @@ jobs:
       # `moe/streams-workflow-appends`.
       TEMPORALIO: >-
         temporalio @
-        git+https://github.com/temporalio/sdk-python@485635e6da58345f624c05d981236f6755f4ae58
+        git+https://github.com/temporalio/sdk-python@a3b93db0417f3c4f36d1f801dae12d1cf9e8b56e
     defaults:
       run:
         working-directory: python
