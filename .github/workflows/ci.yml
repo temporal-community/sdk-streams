@@ -45,7 +45,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The tests start their own `redis-server` processes. The image has the binary.
       - run: |
-          docker create --name redis redis:8.12
+          docker create --name redis redis:8
           docker cp redis:/usr/local/bin/redis-server "$RUNNER_TEMP/redis-server"
           echo "REDIS_SERVER=$RUNNER_TEMP/redis-server" >> "$GITHUB_ENV"
       - run: cargo test -- --include-ignored
@@ -86,7 +86,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       # The tests start their own `redis-server` processes. The image has the binary.
       - run: |
-          docker create --name redis redis:8.12
+          docker create --name redis redis:8
           docker cp redis:/usr/local/bin/redis-server "$RUNNER_TEMP/redis-server"
           echo "REDIS_SERVER=$RUNNER_TEMP/redis-server" >> "$GITHUB_ENV"
       - run: uv venv && uv pip install --group dev "$TEMPORALIO"
