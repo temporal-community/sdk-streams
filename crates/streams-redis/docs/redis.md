@@ -187,26 +187,24 @@ Store that doesn't can write an append of an earlier attempt again.
 | Entry `<ms>` of the Record at the last position | 8 |
 | Entry `<seq>` of that Record | 8 |
 
-The `sequence` of an append is the position of its first Record among the Records that its Workflow
-Task attempt appends to the Stream, from 1. An append with `n` Records has the positions `sequence`
-to `sequence + n - 1`. Core sends Records again when it replays a Workflow, also long after the
-first try and from another Worker, and it can group them in other appends. So the script checks the
-positions of an append that isn't in the window.
+The Records that one Workflow Task attempt appends to a Stream have the positions 1, 2, 3 and so
+on. The `sequence` of an append is the position of its first Record.
 
-| The append | Answer |
+Core sends Records again when it replays a Workflow, also long after the first try and from another
+Worker, and it can group them in other appends. So the script checks the positions of an append that
+isn't in the window. For example, the script wrote Records 1 to 3 of an attempt. Then it gets one of
+these appends.
+
+| The append has | Answer |
 |---|---|
-| The attempt has no values yet | The script writes it. |
-| It starts at the position after the last | The script writes it. |
-| It starts from the first to the last position, and ends after the last | The script writes only the Records after the last position. |
-| It starts at or after the first position, and ends at the last | Success, with the offset of the last Record |
-| It starts at or after the first position, and ends before the last | Success, with no offset |
-| Any other append | `OUT_OF_SEQUENCE` |
+| Records 4 to 5 | The script writes both. |
+| Records 2 to 5 | The script writes only 4 and 5. |
+| Records 2 to 3 | Success, with the offset of Record 3 |
+| Records 1 to 2 | Success, with no offset |
+| Records 5 to 6 | `OUT_OF_SEQUENCE`, because Record 4 is missing |
 
-For example, a Worker sends the positions 1 to 3 in one append, and crashes after the script wrote
-them. The next Worker sends the positions 1 to 6 in one append. The script writes only 4 to 6.
-
-So the written Records of an attempt have no gap. The first one can have a position above 1, for
-example after a Workflow reset.
+The first Record that the script writes for an attempt can have a position above 1, for example
+after a Workflow reset. An append that starts before that Record gets `OUT_OF_SEQUENCE`.
 
 An append checks expiry, then the window, then fencing, then the `sequence`.
 The stored attempt only increases, with fencing enabled or disabled.
