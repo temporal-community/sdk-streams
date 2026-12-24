@@ -251,8 +251,8 @@ impl FromRedisValue for Created {
 
 /// The answer of the append script for one call.
 pub(crate) enum Appended {
-    /// The Stream has the batch, from this call or from an earlier one of the same append. The id
-    /// is that of its last Record, if the Store still knows it.
+    /// The Stream has each Record of the batch, from this call or from a call before it. The id is
+    /// that of the last Record, if the Store still knows it.
     Written(Option<EntryId>),
     /// The refusal of this call. The calls after it still ran.
     Refused(RedisError),

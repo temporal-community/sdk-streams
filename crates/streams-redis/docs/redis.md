@@ -77,7 +77,7 @@ a script short.
 The script writes the batches of a request in order and answers each append. A refused append,
 such as a `FENCED` one, fails no other append of its request, with one exception. The refused append
 can have Records after the last written one of its Workflow Task attempt. A later append of that
-attempt that starts after them leaves a gap, so it gets `OUT_OF_SEQUENCE`. A Redis error ends the
+attempt that starts after them leaves a gap, so the script refuses it too. A Redis error ends the
 script, and the batches before it stay written. If that error is no outage, the Store sends each
 append of the request alone, and the written ones get their answers from the window.
 
@@ -152,8 +152,8 @@ finds its batches there. An append with a request key of the window gets the fir
 after a later attempt wrote. It adds no Records and does not extend retention.
 
 Each Store has a separate window, so the script doesn't find a batch that another Store wrote. If
-another Store sends that batch again, the script still knows an append of a Workflow by its
-`sequence`. It writes an append of a client or an Activity a second time.
+another Store sends that batch again, the script still knows the Records of a Workflow by their
+positions. It writes an append of a client or an Activity a second time.
 
 The window expires `retention` after the last batch of its Store. A Store that sends one request
 again for longer than that can write an append of a client or an Activity twice.
@@ -195,13 +195,13 @@ Worker, and it can group them in other appends. So the script checks the positio
 isn't in the window. For example, the script wrote Records 1 to 3 of an attempt. Then it gets one of
 these appends.
 
-| The append has | Answer |
+| The append has | The script |
 |---|---|
-| Records 4 to 5 | The script writes both. |
-| Records 2 to 5 | The script writes only 4 and 5. |
-| Records 2 to 3 | Success, with the offset of Record 3 |
-| Records 1 to 2 | Success, with no offset |
-| Records 5 to 6 | `OUT_OF_SEQUENCE`, because Record 4 is missing |
+| Records 4 to 5 | Writes both. |
+| Records 2 to 5 | Writes only 4 and 5. |
+| Records 2 to 3 | Writes nothing, and returns success with the offset of Record 3. |
+| Records 1 to 2 | Writes nothing, and returns success with no offset. |
+| Records 5 to 6 | Returns `OUT_OF_SEQUENCE`, because Record 4 is missing. |
 
 The first Record that the script writes for an attempt can have a position above 1, for example
 after a Workflow reset. An append that starts before that Record gets `OUT_OF_SEQUENCE`.
