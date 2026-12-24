@@ -62,9 +62,9 @@ through the `SSL_CERT_FILE` variable, and the Store can't send a client certific
 Counts must be positive. `retention` and `wait.timeout` must be at least 1 ms.
 `response_timeout` must be positive, and more than 100 ms above `wait.timeout`. A Stream keeps
 its original retention.
-An append with a remembered request id writes nothing. An append of a Workflow also writes nothing
-if the Store wrote its `sequence` before. An append of a client or an Activity that another Store
-sends again is written again.
+An append with a remembered request id writes nothing. An append of a Workflow writes only the
+Records that the Store didn't write before for its Workflow Task attempt. An append of a client or
+an Activity that another Store sends again is written again.
 See the [operator guide](crates/streams-redis/docs/redis.md) for access, persistence and storage.
 
 A Workflow that reads a Stream reads the same Records again each time it replays, also after a

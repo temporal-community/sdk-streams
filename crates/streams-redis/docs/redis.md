@@ -75,11 +75,11 @@ the window for each append, so its time grows with the appends times the window.
 a script short.
 
 The script writes the batches of a request in order and answers each append. A refused append,
-such as a `FENCED` one, fails no other append of its request, with one exception. After a refused
-append of a Workflow Task attempt that wrote before, the later appends of that attempt come after a
-missing one, so each of them gets `OUT_OF_SEQUENCE`. A Redis error ends the script, and the batches
-before it stay written. If that error is no outage, the Store sends each append of the request
-alone, and the written ones get their answers from the window.
+such as a `FENCED` one, fails no other append of its request, with one exception. The refused append
+can have Records after the last written one of its Workflow Task attempt. A later append of that
+attempt that starts after them leaves a gap, so it gets `OUT_OF_SEQUENCE`. A Redis error ends the
+script, and the batches before it stay written. If that error is no outage, the Store sends each
+append of the request alone, and the written ones get their answers from the window.
 
 An outage is a failure that a create or a read reports as `STORE_UNAVAILABLE`, such as a lost
 connection, a missing permission or a `TRYAGAIN`. Through it the Store keeps the appends and sends
@@ -182,24 +182,30 @@ Store that doesn't can write an append of an earlier attempt again.
 | Field | Bytes |
 |---|---|
 | Attempt key | 28 |
-| First `sequence` | 8 |
-| Highest `sequence` | 8 |
-| Entry `<ms>` of the batch with the highest `sequence` | 8 |
-| Last `<seq>` of that batch | 8 |
+| First written position | 8 |
+| Last written position | 8 |
+| Entry `<ms>` of the Record at the last position | 8 |
+| Entry `<seq>` of that Record | 8 |
 
-The `sequence` of an append is its position among the appends of its Workflow Task attempt to the
-Stream. Core sends an append again when it replays a Workflow, also long after the first try and
-from another Worker. So the script checks the `sequence` of an append that isn't in the window.
+The `sequence` of an append is the position of its first Record among the Records that its Workflow
+Task attempt appends to the Stream, from 1. An append with `n` Records has the positions `sequence`
+to `sequence + n - 1`. Core sends Records again when it replays a Workflow, also long after the
+first try and from another Worker, and it can group them in other appends. So the script checks the
+positions of an append that isn't in the window.
 
 | The append | Answer |
 |---|---|
 | The attempt has no values yet | The script writes it. |
-| Its `sequence` is one more than the highest | The script writes it. |
-| Its `sequence` is the highest | Success, with the offset of that batch |
-| Its `sequence` is from the first to below the highest | Success, with no offset |
-| Any other `sequence` | `OUT_OF_SEQUENCE` |
+| It starts at the position after the last | The script writes it. |
+| It starts from the first to the last position, and ends after the last | The script writes only the Records after the last position. |
+| It starts at or after the first position, and ends at the last | Success, with the offset of the last Record |
+| It starts at or after the first position, and ends before the last | Success, with no offset |
+| Any other append | `OUT_OF_SEQUENCE` |
 
-So the written batches of an attempt have no gap. The first one can have a `sequence` above 1, for
+For example, a Worker sends the positions 1 to 3 in one append, and crashes after the script wrote
+them. The next Worker sends the positions 1 to 6 in one append. The script writes only 4 to 6.
+
+So the written Records of an attempt have no gap. The first one can have a position above 1, for
 example after a Workflow reset.
 
 An append checks expiry, then the window, then fencing, then the `sequence`.

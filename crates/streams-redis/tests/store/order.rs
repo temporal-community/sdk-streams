@@ -741,6 +741,52 @@ async fn write_and_replay(redis: &Redis, seed: u64) {
     }
 }
 
+// The Workers of a run replay one attempt in turn. Each one starts at a written Record or at the
+// next one, groups the Records in calls of any size, and stops after any call.
+#[tokio::test]
+#[ignore = "needs Redis"]
+async fn an_attempt_writes_each_record_once_for_any_calls_that_send_it() {
+    let redis = Redis::start(&[]);
+    for seed in seeds(40) {
+        let mut rng = Rng::new(seed);
+        let fence = rng.pick(&[Fence::Off, Fence::On]);
+        let stores = [(); 2].map(|()| {
+            let mut options = standalone(redis.url());
+            options.key_prefix = format!("split-{seed}").parse().unwrap();
+            options.fence = fence;
+            runtime(options)
+        });
+        stores[0].create_no_id(&create("s")).await.unwrap();
+        // A run after a reset has the results of its first Records in History.
+        let first = 1 + rng.below(3);
+        let data: Vec<_> = (0..20).map(|at| format!("{at}").into_bytes()).collect();
+        let (mut written, mut answers) = (0, Vec::new());
+        while written < data.len() {
+            let store = rng.pick(&[0, 1]);
+            let mut start = rng.below(written + 1);
+            while start < data.len() && !rng.chance(20) {
+                let end = data.len().min(start + 1 + rng.below(6));
+                let call = AppendRecordsRequest {
+                    sequence: (first + start) as i64,
+                    records: data[start..end].iter().map(|data| record(data)).collect(),
+                    ..workflow_append(1, 0, b"")
+                };
+                written = written.max(end);
+                let answer = stores[store].append_no_id(&call).await.unwrap();
+                answers.push((end, end == written, answer.last_offset));
+                start = end;
+            }
+        }
+        let records = records(&stores[0], "s").await;
+        let (found, offsets): (Vec<_>, Vec<_>) = records.into_iter().unzip();
+        assert_eq!(found, data, "seed {seed}");
+        for (end, at_last, offset) in answers {
+            let wanted = if at_last { &offsets[end - 1][..] } else { &[] };
+            assert_eq!(offset, wanted, "seed {seed}, a call that ends at {end}");
+        }
+    }
+}
+
 // The sender of the Stream runs at the first await, so the calls before it go in one request.
 #[tokio::test]
 #[ignore = "needs Redis"]

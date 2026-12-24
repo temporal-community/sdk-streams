@@ -10,20 +10,22 @@
 -- 1. The field of the Producer
 -- 2. The attempt key of the batch (28 bytes)
 -- 3. The request key of the batch (16 bytes)
--- 4. The `sequence` of the batch, 1 or more for a Workflow Producer and 0 for any other one
+-- 4. The `sequence` of the batch. For a Workflow Producer it's the position of the first Record
+--    among the Records that the Workflow Task attempt appends to the Stream, from 1. It's 0 for
+--    any other Producer.
 -- 5. The encoded Producer
 -- 6. The number of Records, 1 or more
 -- 7. The encoded body of each Record, one argument each
 --
--- Returns one answer for each call, in the order of the calls. It's the `<ms>` of the batch's
--- Records and the `<seq>` of the last one, or the refusal of that call alone. It's nil for a batch
--- that the Stream has and whose ids the Store no longer knows.
+-- Returns one answer for each call, in the order of the calls. It's the `<ms>` and the `<seq>` of
+-- the last Record of the batch, or the refusal of that call alone. It's nil for a batch that the
+-- Stream has and whose ids the Store no longer knows.
 local meta, log, producers, tries, window = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
 local fence, window_size, try = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3])
 -- A batch in the window is its request key and the two numbers of its answer, 8 bytes each.
 local REQUEST, BATCH = 16, 32
 -- The bytes of one attempt in the state of a Workflow Producer. They are the attempt key, the first
--- and the highest `sequence` that the Store wrote, and the offset of the highest one.
+-- and the last position that the Store wrote, and the offset of the Record at the last position.
 local WRITTEN = ATTEMPT + 32
 -- TCP gives up on a held try long before an hour. A try that lands later than that could break
 -- the order.
@@ -108,21 +110,24 @@ local function append(call)
   if older and fence == '1' then
     return refuse('FENCED', 'A later attempt of the Producer already wrote to the Stream')
   end
-  local first, others = sequence, state
+  local first_record = call.first_record
+  local first, last, others = sequence, sequence + call.last_record - first_record, state
   if sequence > 0 then
     for at = 1, #state, WRITTEN do
       if string.sub(state, at, at + ATTEMPT - 1) == attempt then
         local lowest, highest, ms, seq = struct.unpack('>I8I8I8I8', state, at + ATTEMPT)
-        if sequence == highest then
+        if sequence < lowest or sequence > highest + 1 then
+          local range = 'The append has the Records %.0f to %.0f of its Workflow Task attempt, and '
+            .. 'the Store wrote %.0f to %.0f'
+          return refuse('OUT_OF_SEQUENCE', string.format(range, sequence, last, lowest, highest))
+        elseif last == highest then
           return {ms, seq}
-        elseif lowest <= sequence and sequence < highest then
+        elseif last < highest then
           -- Redis sends `false` as a nil. A Lua nil would end the list of the answers here.
           return false
-        elseif sequence ~= highest + 1 then
-          local range = 'The append has the sequence %.0f, and the Store wrote %.0f to %.0f of its '
-            .. 'Workflow Task attempt'
-          return refuse('OUT_OF_SEQUENCE', string.format(range, sequence, lowest, highest))
         end
+        -- A replay can send written Records and new ones in one call, so skip the written ones.
+        first_record = first_record + highest + 1 - sequence
         first, others = lowest, string.sub(state, 1, at - 1) .. string.sub(state, at + WRITTEN)
         break
       end
@@ -141,14 +146,14 @@ local function append(call)
   local function id(entry_seq)
     return string.format('%.0f-%.0f', ms, entry_seq)
   end
-  local first_seq, last_seq = seq, seq + (call.last_record - call.first_record)
+  local first_seq, last_seq = seq, seq + (call.last_record - first_record)
   -- Above this range Lua can round two consecutive ids to the same number.
   if ms > 2^53 - 1 or last_seq > 2^53 - 1 then
     return refuse('STORE_CORRUPT', 'Stream entry id exceeds the supported range')
   end
   local offsets = struct.pack('>I8I8', ms, last_seq)
   if sequence > 0 then
-    local written = attempt .. struct.pack('>I8I8', first, sequence) .. offsets
+    local written = attempt .. struct.pack('>I8I8', first, last) .. offsets
     -- A Store that fences refuses the older attempts, so it needs the values of this one only.
     if fence == '1' then
       others = ''
@@ -157,11 +162,11 @@ local function append(call)
   elseif not older then
     state = attempt
   end
-  local first_body = ARGV[call.first_record]
+  local first_body = ARGV[first_record]
   -- The first XADD can still reject a wrong-type log or a stale id. Do it before
   -- updating the metadata, including the mark of a previously lost log.
   redis.call('XADD', log, id(first_seq), 'p', call.producer, 'r', first_body)
-  for at = call.first_record + 1, call.last_record do
+  for at = first_record + 1, call.last_record do
     seq = seq + 1
     redis.call('XADD', log, id(seq), 'b', first_seq, 'r', ARGV[at])
   end
