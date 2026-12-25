@@ -49,6 +49,9 @@ pub enum AppendReason {
     /// A Record or the batch is larger than the Store allows. The runtime returns it for a batch
     /// over its [`StoreLimits`](crate::contract::record::StoreLimits).
     TooLarge,
+    /// The batch doesn't continue the Records that the Store wrote for its Workflow Task attempt.
+    /// It leaves a gap after the last one, or it starts before the first one.
+    OutOfSequence,
     /// A reason that any call can return.
     Other(AnyReason),
 }
@@ -215,6 +218,7 @@ impl From<AppendReason> for StreamErrorReason {
             AppendReason::Expired => Self::Expired,
             AppendReason::Fenced => Self::Fenced,
             AppendReason::TooLarge => Self::TooLarge,
+            AppendReason::OutOfSequence => Self::OutOfSequence,
             AppendReason::Other(reason) => reason.into(),
         }
     }

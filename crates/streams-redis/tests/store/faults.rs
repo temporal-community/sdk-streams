@@ -3,7 +3,7 @@
 
 use crate::support::{
     MADE, NoRequestId, Proxy, Redis, append, create, describe, free_port, keys, read, reason,
-    runtime, snapshot, standalone,
+    runtime, send_raw, snapshot, standalone, store_keys,
 };
 use std::{future::Future, time::Duration};
 use temporalio_streams_redis::{AnyReason, RedisStoreError, StreamError, proto::StreamErrorReason};
@@ -102,6 +102,99 @@ async fn an_append_to_a_stream_with_a_broken_retention_writes_nothing() {
     }
 }
 
+// The count of tries belongs to the Store. A bad try key must not move it, or every Stream fails.
+#[tokio::test]
+#[ignore = "needs Redis"]
+async fn a_bad_try_key_fails_only_the_appends_to_its_stream() {
+    let redis = Redis::start(&[]);
+    let mut admin = redis.admin().await;
+    let store = runtime(standalone(redis.url()));
+    store.create_no_id(&create("good")).await.unwrap();
+    let broken = [
+        "4503599627370496",
+        "9007199254740991",
+        "18446744073709551615",
+        "1e15",
+        "0x1000000",
+        "abc",
+    ];
+    // The Store counts on from a number it takes, so this one comes last.
+    let taken = "4503599627370495";
+    for (at, key) in broken.into_iter().chain([taken]).enumerate() {
+        let stream_id = format!("bad{at}");
+        store.create_no_id(&create(&stream_id)).await.unwrap();
+        store
+            .append_no_id(&append(&stream_id, &[b"x"]))
+            .await
+            .unwrap();
+        let [tries] = store_keys(&mut admin, "temporal-streams", &stream_id, "tries")
+            .await
+            .try_into()
+            .unwrap();
+        let mut change = redis::cmd("HSET");
+        change.arg(&tries).arg("n").arg(key);
+        let _: i64 = change.query_async(&mut admin).await.unwrap();
+        let before = snapshot(&mut admin, "temporal-streams", &stream_id).await;
+        // A number that Rust can't read would make the Store retry it as an outage.
+        let next = append(&stream_id, &[b"y"]);
+        let appended = store.append_no_id(&next);
+        let appended = tokio::time::timeout(Duration::from_secs(10), appended).await;
+        let appended = appended.unwrap_or_else(|_| panic!("{key}: no answer"));
+        if key == taken {
+            appended.unwrap_or_else(|error| panic!("{key}: {error:?}"));
+        } else {
+            assert_eq!(reason(appended), StreamErrorReason::StoreCorrupt, "{key}");
+            let after = snapshot(&mut admin, "temporal-streams", &stream_id).await;
+            assert_eq!(after, before, "{key}");
+            let mut number = redis::cmd("HGET");
+            number.arg(&tries).arg("n");
+            let number: String = number.query_async(&mut admin).await.unwrap();
+            assert_eq!(number, key);
+        }
+        let new = format!("new{at}");
+        store.create_no_id(&create(&new)).await.unwrap();
+        for other in ["good", &new, "good", &new] {
+            let appended = store.append_no_id(&append(other, &[b"z"])).await;
+            appended.unwrap_or_else(|error| panic!("{key}, {other}: {error:?}"));
+        }
+    }
+}
+
+// Any client can call the script with its own try number, and Lua compares doubles.
+#[tokio::test]
+#[ignore = "needs Redis"]
+async fn a_try_number_that_a_double_cannot_hold_writes_nothing() {
+    let redis = Redis::start(&[]);
+    let proxy = Proxy::start(redis.port).await;
+    let store = runtime(standalone(proxy.url()));
+    store.create_no_id(&create("s")).await.unwrap();
+    store.append_no_id(&append("s", &[b"x"])).await.unwrap();
+    let call = redis::parse_redis_value(&proxy.last_script()).unwrap();
+    let mut args: Vec<Vec<u8>> = redis::from_redis_value(call).unwrap();
+    // `EVALSHA`, the digest and the count of the keys come first, then the keys and `ARGV`. So
+    // `args[3 + keys + 2]` is `ARGV[3]`, the try number.
+    let keys: usize = String::from_utf8_lossy(&args[2]).parse().unwrap();
+    args[3 + keys + 2] = b"9007199254740992".to_vec();
+    let mut call = redis::cmd("EVALSHA");
+    call.arg(&args[1..]);
+    let mut admin = redis.admin().await;
+    let [tries] = store_keys(&mut admin, "temporal-streams", "s", "tries")
+        .await
+        .try_into()
+        .unwrap();
+    let mut number = redis::cmd("HGET");
+    number.arg(&tries).arg("n");
+    let newest: String = number.query_async(&mut admin).await.unwrap();
+    let before = snapshot(&mut admin, "temporal-streams", "s").await;
+    let reply = send_raw(redis.port, &call.get_packed_command()).await;
+    let corrupt = "STREAM_ERROR_REASON_STORE_CORRUPT";
+    let refused = matches!(&reply, redis::Value::ServerError(error) if error.code() == corrupt);
+    assert!(refused, "{reply:?}");
+    assert_eq!(snapshot(&mut admin, "temporal-streams", "s").await, before);
+    let after: String = number.query_async(&mut admin).await.unwrap();
+    assert_eq!(after, newest);
+}
+
 /// Returns the first answer of `call` that is no outage, as a caller that retries gets it.
 pub(crate) async fn after_outage<T, R, F>(call: impl Fn() -> F) -> Result<T, StreamError<R>>
 where
@@ -126,11 +219,10 @@ where
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Redis"]
-async fn a_lost_reply_is_an_outage_and_its_retry_writes_nothing() {
+async fn a_retry_after_a_lost_reply_writes_nothing() {
     let redis = Redis::start(&[]);
     let proxy = Proxy::start(redis.port).await;
     let store = runtime(standalone(proxy.url()));
-    let unavailable = StreamErrorReason::StoreUnavailable;
     // Redis has each script after these calls, so the next call of one runs it at its first try.
     store.create_no_id(&create("warm")).await.unwrap();
     store.append_no_id(&append("warm", &[b"x"])).await.unwrap();
@@ -139,23 +231,19 @@ async fn a_lost_reply_is_an_outage_and_its_retry_writes_nothing() {
     proxy.lose_next_reply();
     assert_eq!(
         reason(store.create_stream(&request, request_id).await),
-        unavailable
+        StreamErrorReason::StoreUnavailable
     );
     let created = after_outage(|| store.create_stream(&request, request_id)).await;
     assert_eq!(created, Ok(MADE));
 
-    let (request, request_id) = (append("s", &[b"a", b"b"]), "append-1");
+    // The Store tries an append again itself, with the same request key.
+    let tries = proxy.scripts();
     proxy.lose_next_reply();
-    assert_eq!(
-        reason(store.append_records(&request, request_id).await),
-        unavailable
-    );
-    let appended = after_outage(|| store.append_records(&request, request_id))
-        .await
-        .unwrap();
+    let appended = store.append_no_id(&append("s", &[b"a", b"b"])).await;
+    assert_eq!(proxy.scripts(), tries + 2);
     let page = store.read_records(&read("s", &[])).await.unwrap();
-    let offsets: Vec<_> = page.records.iter().map(|record| &record.offset).collect();
-    assert_eq!(offsets, [&appended.first_offset, &appended.last_offset]);
+    assert_eq!(page.records.len(), 2);
+    assert_eq!(page.records[1].offset, appended.unwrap().last_offset);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -185,12 +273,12 @@ async fn a_wrong_setup_is_an_outage_that_says_its_cause() {
     let mut admin = redis.admin().await;
     let _: () = redis::cmd("ACL")
         .arg("SETUSER")
-        .arg("no-xadd")
+        .arg("no-pexpireat")
         .arg("on")
         .arg(">pw")
         .arg("~*")
         .arg("+@all")
-        .arg("-xadd")
+        .arg("-pexpireat")
         .query_async(&mut admin)
         .await
         .unwrap();
@@ -212,14 +300,8 @@ async fn a_wrong_setup_is_an_outage_that_says_its_cause() {
         "{message}"
     );
 
-    let no_xadd = runtime(standalone(url("no-xadd:pw")));
-    no_xadd.create_no_id(&create("s")).await.unwrap();
-    let message = outage(
-        no_xadd
-            .append_no_id(&append("s", &[b"x"]))
-            .await
-            .unwrap_err(),
-    );
+    let no_pexpireat = runtime(standalone(url("no-pexpireat:pw")));
+    let message = outage(no_pexpireat.create_no_id(&create("s")).await.unwrap_err());
     let message = message.to_lowercase();
     assert!(
         message.contains("user") && message.contains("command"),
@@ -248,9 +330,10 @@ async fn a_wrong_setup_is_an_outage_that_says_its_cause() {
 async fn rejected_writes_leave_the_stream_and_its_expiries_intact() {
     let redis = Redis::start(&[]);
     let mut admin = redis.admin().await;
+    let proxy = Proxy::start(redis.port).await;
     let store = runtime(standalone(format!(
         "redis://writer:local-test@127.0.0.1:{}",
-        redis.port
+        proxy.port
     )));
     let writer = |rules: &[&str]| {
         let mut cmd = redis::cmd("ACL");
@@ -287,13 +370,16 @@ async fn rejected_writes_leave_the_stream_and_its_expiries_intact() {
             .query_async::<()>(&mut admin)
             .await
             .unwrap();
-        outage(store.append_records(&request, &id).await.unwrap_err());
+        // The Store tries the append again until an operator fixes the setup.
+        let tries = proxy.scripts();
+        let appended = store.append_records(&request, &id);
+        proxy.until_scripts(tries + 2).await;
         assert_eq!(snapshot(&mut admin, "temporal-streams", "s").await, before);
         writer(&["clearselectors", grant])
             .query_async::<()>(&mut admin)
             .await
             .unwrap();
-        let appended = store.append_records(&request, &id).await.unwrap();
+        let appended = appended.await.unwrap();
         let written = snapshot(&mut admin, "temporal-streams", "s").await;
         assert_eq!(store.append_records(&request, &id).await.unwrap(), appended);
         assert_eq!(snapshot(&mut admin, "temporal-streams", "s").await, written);

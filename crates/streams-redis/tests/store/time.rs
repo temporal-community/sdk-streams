@@ -3,13 +3,15 @@
 use crate::{
     reads::until_blocked,
     support::{
-        MADE, NoRequestId, Redis, append, create, describe, keys, read, reason, runtime, standalone,
+        MADE, NoRequestId, Redis, append, create, describe, keys, read, reason, record, runtime,
+        standalone, store_keys, workflow_append,
     },
 };
 use redis::aio::MultiplexedConnection;
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 use temporalio_streams_redis::proto::{
-    CreateStreamRequest, ReadRecordsResponse, StreamErrorReason, StreamIdConflictPolicy,
+    AppendRecordsRequest, CreateStreamRequest, ReadRecordsResponse, StreamErrorReason,
+    StreamIdConflictPolicy,
 };
 
 /// How long the meta key stays after its Stream expired, in ms.
@@ -37,11 +39,13 @@ async fn expiry(admin: &mut MultiplexedConnection, keys: &[String; 3]) -> (i64, 
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Redis"]
-async fn the_retention_starts_again_at_each_append() {
+async fn each_append_starts_the_retention_again_and_that_of_the_window_of_its_store() {
     #[derive(Debug)]
     enum Call {
         Create,
         Append,
+        /// An append of two Records of a Workflow Task attempt, from this position.
+        Workflow(i64),
         Resend,
         RetryCreate,
         UseExisting,
@@ -71,6 +75,8 @@ async fn the_retention_starts_again_at_each_append() {
         let retention = ttl.as_millis().min(MAX_TTL) as i64;
         let mut wrote = (0, 0);
         let mut appends = 0;
+        // When the window of each Store that wrote expires.
+        let mut windows = BTreeMap::new();
         for (call, via) in [
             (Call::Create, 0),
             (Call::Read, 1),
@@ -78,12 +84,15 @@ async fn the_retention_starts_again_at_each_append() {
             (Call::RetryCreate, 1),
             (Call::UseExisting, 1),
             (Call::Append, 1),
-            (Call::Resend, 0),
+            (Call::Resend, 1),
             (Call::RetryCreate, 1),
             (Call::UseExisting, 1),
             (Call::Read, 1),
             (Call::Describe, 1),
             (Call::Append, 0),
+            (Call::Workflow(1), 1),
+            // The Stream has the first Record of this append, so the Store writes only the second.
+            (Call::Workflow(2), 0),
         ] {
             let store = &stores[via];
             let context = format!("case {case}, {call:?}");
@@ -103,6 +112,15 @@ async fn the_retention_starts_again_at_each_append() {
                         .append_records(&append("s", &[b"x", b"y"]), &request_id)
                         .await
                         .unwrap();
+                    true
+                }
+                Call::Workflow(sequence) => {
+                    let request = AppendRecordsRequest {
+                        sequence,
+                        records: vec![record(b"x"), record(b"y")],
+                        ..workflow_append(1, 0, b"")
+                    };
+                    store.append_no_id(&request).await.unwrap();
                     true
                 }
                 Call::Resend => {
@@ -148,6 +166,18 @@ async fn the_retention_starts_again_at_each_append() {
             // A key that the Stream doesn't have yet gets its expiry with its first write.
             let mut others = expiries[1..].iter().filter(|at| **at != -2);
             assert!(others.all(|at| *at == exp), "{expiries:?}, {context}");
+            if matches!(call, Call::Append | Call::Workflow(_)) {
+                windows.insert(via, exp);
+            }
+            let mut expiries: Vec<i64> = Vec::new();
+            for window in store_keys(&mut admin, &prefix, "s", "window").await {
+                let mut expiry = redis::cmd("PEXPIRETIME");
+                expiries.push(expiry.arg(window).query_async(&mut admin).await.unwrap());
+            }
+            expiries.sort();
+            let mut wanted: Vec<i64> = windows.values().copied().collect();
+            wanted.sort();
+            assert_eq!(expiries, wanted, "{context}");
         }
     }
 }

@@ -7,8 +7,8 @@ end
 -- Stream from one that nobody created.
 local TOMBSTONE = 30 * 24 * 60 * 60 * 1000
 
--- Redis authorizes each command as it runs. Check all target keys before changing any
--- of them, including deployments that grant permissions with separate ACL selectors.
+-- Redis authorizes each command as it runs, also with separate ACL selectors. A script checks a
+-- command before the first write that must not stand without it.
 local function require_write(cmd, ...)
   if not redis.acl_check_cmd(cmd, ...) then
     error('ACL failure in script: the user lacks permission for command ' .. cmd)

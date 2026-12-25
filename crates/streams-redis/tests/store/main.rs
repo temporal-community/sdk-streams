@@ -5,6 +5,7 @@
 mod acl;
 mod cluster;
 mod faults;
+mod order;
 mod reads;
 mod requests;
 mod rules;

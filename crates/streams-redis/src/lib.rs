@@ -17,6 +17,7 @@
 //! bridge can't pass the Store to Core's own `StreamRuntime`. Core and the Store exchange encoded
 //! protos instead.
 
+mod appends;
 mod conn;
 // `scripts/sync-contract.sh` copies this from Core, so it must stay byte-identical. It allows the
 // lints that this crate adds on top of Core's. rustfmt skips it because the changed paths sort in

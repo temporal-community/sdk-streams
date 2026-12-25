@@ -21,14 +21,11 @@ pub(crate) fn producer_keys(producer: &Producer) -> RedisStoreResult<(Vec<u8>, A
 
 // Fixed-size keys bound resend state. Random keys disable deduplication between calls
 // without a request id while preserving protection for a transport retry of one call.
-pub(crate) fn request_key(scope: &[u8], request_id: &str) -> RequestKey {
+pub(crate) fn request_key(request_id: &str) -> RequestKey {
     if request_id.is_empty() {
         return rand::random();
     }
-    let digest = Sha256::new()
-        .chain_update(scope)
-        .chain_update(request_id)
-        .finalize();
+    let digest = Sha256::digest(request_id);
     let mut key = [0; REQUEST_KEY_LEN];
     key.copy_from_slice(&digest[..REQUEST_KEY_LEN]);
     key

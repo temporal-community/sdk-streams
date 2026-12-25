@@ -262,9 +262,9 @@ async fn connect(servers: &RedisServers, response_timeout: Duration) -> RedisRes
     }
 }
 
-struct WriteAndWait<'a> {
-    call: &'a ScriptCall,
-    wait: Wait,
+pub(crate) struct WriteAndWait<'a> {
+    pub(crate) call: &'a ScriptCall,
+    pub(crate) wait: Wait,
 }
 
 impl PooledCall<Shared> for WriteAndWait<'_> {
@@ -338,18 +338,14 @@ impl Connections {
         self.shared.clone()
     }
 
-    pub(crate) async fn write_and_wait<T: FromRedisValue>(
+    pub(crate) async fn write_and_wait<P: PooledCall<Shared>>(
         &self,
-        call: &ScriptCall,
-        wait: Wait,
-    ) -> RedisStoreResult<(T, usize)> {
+        write: &P,
+    ) -> RedisStoreResult<P::Answer> {
         let give_up = tokio::time::sleep(self.response_timeout);
         let open = || connect(&self.servers, self.response_timeout);
-        let write = WriteAndWait { call, wait };
-        match self.writers.call(give_up, open, &write).await? {
-            Called::Answered((answer, acknowledged)) => {
-                Ok((from_redis_value(answer)?, acknowledged))
-            }
+        match self.writers.call(give_up, open, write).await? {
+            Called::Answered(answer) => Ok(answer),
             Called::Busy => Err(RedisStoreError::Unavailable(
                 "No connection for a write that waits for its replicas got free in time"
                     .to_string(),
