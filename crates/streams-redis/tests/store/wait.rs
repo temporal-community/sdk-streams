@@ -256,3 +256,35 @@ async fn a_cluster_write_waits_for_the_replica_of_its_own_node() {
     let retried = after_outage(|| store.create_stream(&first, &request_id)).await;
     assert_eq!(retried, Ok(MADE));
 }
+
+// The `SET` of the count gets no `WAIT`, so a Store that starts while the shard of the count has
+// no replica still writes the Streams of the other shards.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Redis"]
+async fn a_new_store_writes_while_the_shard_of_the_count_has_no_replica() {
+    let cluster = Cluster::start_with_replicas().await;
+    let short = Duration::from_millis(100);
+    // This Store records the count while every replica is there.
+    let recorded = waits(cluster.options(), short);
+    recorded.create_no_id(&create("first")).await.unwrap();
+    let node_of = async |key: &str| cluster.node_of(slot_of(&cluster.nodes[0], key).await);
+    let shard = node_of("temporal-streams:{temporal-streams/buckets}").await;
+    let mut ids = (0..).map(|id: u32| id.to_string());
+    let other = loop {
+        let id = ids.next().unwrap();
+        let [meta, ..] = keys("temporal-streams", &id);
+        if node_of(&meta).await.port != shard.port {
+            break create(&id);
+        }
+    };
+    // The shard loses its replica, which can't connect again while it's paused.
+    let mut nodes = cluster.nodes.iter();
+    let at = nodes.position(|node| node.port == shard.port).unwrap();
+    cluster.replicas[at].pause();
+    let mut kill = redis::cmd("CLIENT");
+    kill.arg("KILL").arg("TYPE").arg("replica");
+    let killed: i64 = kill.query_async(&mut shard.admin().await).await.unwrap();
+    assert_eq!(killed, 1);
+    let created = waits(cluster.options(), short).create_no_id(&other).await;
+    assert_eq!(created, Ok(MADE));
+}

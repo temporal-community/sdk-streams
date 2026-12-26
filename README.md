@@ -10,7 +10,7 @@ the Store exchange encoded protos instead.
 
 The unreleased [Python package](python/README.md) exposes `RedisStreamStore`.
 
-Use a fresh `key_prefix` when replacing the namespace-based Store. See the
+The Store doesn't read the keys of the namespace-based Store. See the
 [storage format](crates/streams-redis/docs/redis.md#keys) before using an existing Redis deployment.
 
 ## Using the Store
@@ -48,6 +48,7 @@ try that lands after a later try of the same Store. See
 |---|---|---|
 | `servers` | | One server, or some nodes of a Redis Cluster, each from its URL |
 | `key_prefix` | `temporal-streams` | The prefix of every key |
+| `buckets` | 64 | The count of buckets that the Streams are in, from 1 to 1024 |
 | `retention` | 7 days | How long a Stream stays after its create or its last written batch |
 | `fence` | `Fence::Off` | Whether a write of an earlier attempt of a Producer is refused |
 | `resend_window` | 16 | How many of its batches on a Stream the Store remembers by request id |
@@ -62,6 +63,9 @@ through the `SSL_CERT_FILE` variable, and the Store can't send a client certific
 Counts must be positive. `retention` and `wait.timeout` must be at least 1 ms.
 `response_timeout` must be positive, and more than 100 ms above `wait.timeout`. A Stream keeps
 its original retention.
+`buckets` is fixed for a key prefix. The first Store that creates or appends records it in Redis.
+A Store with another count fails its creates, reads and describes with `STORE_UNAVAILABLE`, and its
+appends wait. See [Buckets](crates/streams-redis/docs/redis.md#buckets) to pick it.
 An append with a remembered request id writes nothing. An append of a Workflow writes only the
 Records that the Store didn't write before for its Workflow Task attempt. An append of a client or
 an Activity that another Store sends again is written again.

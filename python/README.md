@@ -57,6 +57,7 @@ instead.
 | `url` | | One `redis://` or `rediss://` URL, or the URLs of some nodes of a cluster |
 | `cluster` | `False` | Set it for a Redis Cluster |
 | `key_prefix` | `temporal-streams` | The prefix of every key |
+| `buckets` | 64 | The count of buckets that the Streams are in, from 1 to 1024 |
 | `retention` | 7 days | How long a Stream stays after its create or its last written batch |
 | `fence` | `False` | Refuse a write of an earlier attempt of a Producer |
 | `resend_window` | 16 | How many of its batches on a Stream the Store remembers by request id |
@@ -68,6 +69,9 @@ instead.
 
 The URL sets the credentials and TLS. A Redis key has no Temporal namespace, so give each
 namespace its own `key_prefix`. A Stream keeps the `retention` of the Store that created it.
+`buckets` is fixed for a key prefix. The first Store that creates or appends records it in Redis.
+A Store with another count fails its creates, reads and describes with `STORE_UNAVAILABLE`, and its
+appends wait.
 An append with a remembered request id writes nothing. An append of a Workflow writes only the
 Records that the Store didn't write before for its Workflow Task attempt. An append of a client or
 an Activity that another Store sends again is written again.

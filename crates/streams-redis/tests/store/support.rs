@@ -4,6 +4,7 @@ use redis::{
     aio::{ConnectionLike, MultiplexedConnection},
     cluster_async::ClusterConnection,
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
@@ -260,15 +261,44 @@ impl NoRequestId for StreamRuntime {
     }
 }
 
-/// Returns the start of each key of a Stream, as `docs/redis.md` gives it.
-fn base(prefix: &str, stream_id: &str) -> String {
-    let id = stream_id.replace('%', "%25").replace('}', "%7D");
-    format!("{prefix}:{{{id}}}")
+/// Returns the bucket of a Stream with the default count of buckets, as `docs/redis.md` gives it.
+pub(crate) fn bucket(stream_id: &str) -> u64 {
+    let digest = Sha256::digest(stream_id.as_bytes());
+    u64::from_be_bytes(digest[..8].try_into().unwrap()) % 64
+}
+
+/// Returns the start of each key of a Stream, with the default count of buckets.
+pub(crate) fn base(prefix: &str, stream_id: &str) -> String {
+    format!("{prefix}:{{{prefix}/{}}}:{stream_id}", bucket(stream_id))
 }
 
 /// Returns the three keys of a Stream, as `docs/redis.md` gives them.
 pub(crate) fn keys(prefix: &str, stream_id: &str) -> [String; 3] {
     ["meta", "log", "producers"].map(|part| format!("{}:{part}", base(prefix, stream_id)))
+}
+
+/// The ids of two notifiers, as `docs/redis.md` gives their form.
+pub(crate) const NOTIFIERS: [&str; 2] = [
+    "0123456789abcdef0123456789abcdef",
+    "fedcba9876543210fedcba9876543210",
+];
+
+/// Writes the notifiers that have watches on a Stream, as a read that leaves a watch will do.
+pub(crate) async fn watch(
+    admin: &mut impl ConnectionLike,
+    prefix: &str,
+    stream_id: &str,
+    notifiers: &[&str],
+) {
+    let [meta, ..] = keys(prefix, stream_id);
+    let mut watched = redis::cmd("HSET");
+    watched.arg(meta).arg("watched").arg(notifiers.concat());
+    let _: i64 = watched.query_async(admin).await.unwrap();
+}
+
+/// Returns the outbox of the bucket of a Stream, as `docs/redis.md` gives it.
+pub(crate) fn outbox(prefix: &str, stream_id: &str) -> String {
+    format!("{prefix}:{{{prefix}/{}}}:outbox", bucket(stream_id))
 }
 
 /// Returns the keys of one kind, `tries` or `window`, of the Stores that appended to a Stream.
@@ -472,6 +502,8 @@ struct Hooks {
     lose: AtomicBool,
     /// The number of script calls that reached a proxy.
     scripts: watch::Sender<usize>,
+    /// The number of `SET` calls that reached a proxy.
+    sets: watch::Sender<usize>,
     /// The number of script calls that go on to Redis. The later ones wait.
     passed: watch::Sender<usize>,
     server: watch::Sender<Server>,
@@ -495,6 +527,7 @@ impl Default for Hooks {
         Self {
             lose: AtomicBool::new(false),
             scripts: watch::Sender::new(0),
+            sets: watch::Sender::new(0),
             passed: watch::Sender::new(usize::MAX),
             server: watch::Sender::new(Server::Up),
             refused: watch::Sender::new(0),
@@ -558,6 +591,17 @@ impl Proxy {
             "{} of {count} script calls came",
             self.scripts()
         );
+    }
+
+    pub(crate) fn sets(&self) -> usize {
+        *self.hooks.sets.borrow()
+    }
+
+    pub(crate) async fn until_sets(&self, count: usize) {
+        let mut sets = self.hooks.sets.subscribe();
+        let reached = sets.wait_for(|sets| *sets >= count);
+        let reached = tokio::time::timeout(Duration::from_secs(20), reached).await;
+        assert!(reached.is_ok(), "{} of {count} SET calls came", self.sets());
     }
 
     /// Lets the first `count` script calls through, counted from the start of the proxy. The
@@ -631,6 +675,31 @@ pub(crate) async fn send_raw(port: u16, command: &[u8]) -> redis::Value {
     }
 }
 
+/// The header of a command, which a relay counts in what a client sends.
+struct Header {
+    bytes: &'static [u8],
+    tail: Vec<u8>,
+}
+
+impl Header {
+    fn new(bytes: &'static [u8]) -> Self {
+        Self {
+            bytes,
+            tail: Vec::new(),
+        }
+    }
+
+    /// Returns how many times the header is in a read. A read can have several pipelined
+    /// commands, and a header can start in the read before.
+    fn count(&mut self, read: &[u8]) -> usize {
+        let seen = [&self.tail[..], read].concat();
+        // The tail is one byte short of the header, so no header counts twice.
+        self.tail = seen[seen.len().saturating_sub(self.bytes.len() - 1)..].to_vec();
+        let windows = seen.windows(self.bytes.len());
+        windows.filter(|bytes| *bytes == self.bytes).count()
+    }
+}
+
 async fn relay(
     client: tokio::net::TcpStream,
     target: u16,
@@ -645,17 +714,17 @@ async fn relay(
     // Whether this connection loses the next bytes that the server sends.
     let cut = AtomicBool::new(false);
     let requests = async {
-        let (mut chunk, mut tail) = ([0; 16 * 1024], Vec::new());
+        let mut chunk = [0; 16 * 1024];
+        let (mut evalsha, mut set) = (
+            Header::new(b"\r\nEVALSHA"),
+            Header::new(b"\r\n$3\r\nSET\r\n"),
+        );
         while let Ok(read @ 1..) = from_client.read(&mut chunk).await {
-            // A read can have several pipelined commands, and a header can start in the read
-            // before. The tail is one byte short of a header, so no header counts twice.
-            let seen = [&tail[..], &chunk[..read]].concat();
-            let header = b"\r\nEVALSHA";
-            let scripts = seen
-                .windows(header.len())
-                .filter(|bytes| bytes == header)
-                .count();
-            tail = seen[seen.len().saturating_sub(header.len() - 1)..].to_vec();
+            let sets = set.count(&chunk[..read]);
+            if sets > 0 {
+                hooks.sets.send_modify(|count| *count += sets);
+            }
+            let scripts = evalsha.count(&chunk[..read]);
             if scripts > 0 {
                 *last_script.lock() = chunk[..read].to_vec();
                 // A call that waits here came before the test asked to lose a reply.
