@@ -12,3 +12,4 @@ mod rules;
 mod support;
 mod time;
 mod wait;
+mod watches;

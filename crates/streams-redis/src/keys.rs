@@ -5,6 +5,7 @@ use std::num::NonZeroU64;
 // The prefix and the bucket are the hash tag, so the keys of a Stream share one cluster slot for
 // each Lua call, and each prefix has its own hash tags.
 pub(crate) struct StreamKeys {
+    bucket: String,
     base: String,
     tag: String,
 }
@@ -24,8 +25,10 @@ impl StreamKeys {
         let bucket = u64::from_be_bytes(head) % NonZeroU64::from(buckets.get());
         let prefix = prefix.as_str();
         let tag = format!("{prefix}/{bucket}");
+        let bucket = format!("{prefix}:{{{tag}}}");
         Self {
-            base: format!("{prefix}:{{{tag}}}:{stream_id}"),
+            base: format!("{bucket}:{stream_id}"),
+            bucket,
             tag,
         }
     }
@@ -54,6 +57,12 @@ impl StreamKeys {
 
     pub(crate) fn window(&self, store: u128) -> String {
         format!("{}:window:{store:032x}", self.base)
+    }
+
+    /// Returns the outbox of the bucket, which all its Streams share. A key of a Stream has a
+    /// suffix after the id, so no Stream id gives this key.
+    pub(crate) fn outbox(&self) -> String {
+        format!("{}:outbox", self.bucket)
     }
 }
 
@@ -93,6 +102,7 @@ mod tests {
             keys.window(0xab),
             format!("p:{{p/0}}:s:window:{:032x}", 0xab)
         );
+        assert_eq!(keys.outbox(), "p:{p/0}:outbox");
         assert_eq!(keys.slot(), 14467);
         assert_eq!(
             buckets_key(&prefix),

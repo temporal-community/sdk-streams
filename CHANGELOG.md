@@ -34,3 +34,6 @@
   another count fails its creates, reads and describes with `STORE_UNAVAILABLE`, and its appends
   wait. The same holds for each Store of the prefix while the key of the count holds a value that
   isn't a count, until an operator sets it. The Redis user of a Reader needs `+get`.
+- An append of the Redis Store marks a Stream with watches in the outbox of its bucket and
+  publishes the bucket, so that a later release can wake a Workflow run that waits for a Record.
+  The Redis user of a Producer needs `+hdel +zadd +publish` and the channels `&<prefix>:*`.

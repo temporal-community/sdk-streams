@@ -27,7 +27,7 @@ end
 -- Returns the fields of a Stream, or nil when nobody created it. `newest` is `0-0`, which is
 -- never the id of an entry, while the Stream has no Record.
 local function load(meta)
-  local fields = redis.call('HMGET', meta, 'v', 'rid', 'ret', 'exp', 'newest', 'lost')
+  local fields = redis.call('HMGET', meta, 'v', 'rid', 'ret', 'exp', 'newest', 'lost', 'watched')
   if not fields[1] then
     return nil
   end
@@ -38,6 +38,7 @@ local function load(meta)
     exp = fields[4],
     newest = fields[5] or '0-0',
     lost = fields[6],
+    watched = fields[7],
   }
 end
 

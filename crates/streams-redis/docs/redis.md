@@ -23,8 +23,9 @@ The scripts in `lua/` define the stored format. An entry id below means Redis `<
 The Streams of a key prefix are in a fixed number of buckets, the `buckets` option, 64 by default.
 The hash tag of a key holds its prefix and bucket, so the keys of a bucket share one Redis Cluster
 slot, and each prefix has its own hash tags. Each Stream uses three keys, and two more for each
-Store that appends to it, all in its bucket. `<prefix>` is `key_prefix`. `<id>` is the Stream id as
-it is. `<store>` is a random id that each Store takes when it starts.
+Store that appends to it, all in its bucket. The Streams of a bucket share its outbox. `<prefix>`
+is `key_prefix`. `<id>` is the Stream id as it is. `<store>` is a random id that each Store takes
+when it starts.
 
 `<bucket>` is the first 8 bytes of SHA-256 of the UTF-8 Stream id, as a big-endian number, modulo
 `buckets`. With the default prefix and 64 buckets, the Stream `s` is in bucket 61, and its meta key
@@ -37,6 +38,7 @@ is `temporal-streams:{temporal-streams/61}:s:meta`.
 | `<prefix>:{<prefix>/<bucket>}:<id>:producers` | hash | One field per Producer |
 | `<prefix>:{<prefix>/<bucket>}:<id>:tries:<store>` | hash | The newest try number, in field `n` |
 | `<prefix>:{<prefix>/<bucket>}:<id>:window:<store>` | string | The newest batches of a Store |
+| `<prefix>:{<prefix>/<bucket>}:outbox` | sorted set | The Streams with a new Record for a [watch](#watches) |
 | `<prefix>:{<prefix>/buckets}` | string | The count of buckets of the prefix |
 
 Keys contain no Temporal namespace. Use a separate prefix or Redis deployment for each namespace.
@@ -76,6 +78,7 @@ Values in `:meta` are text except `rid`.
 | `exp` | Expiry time in milliseconds since 1970 |
 | `newest` | Newest Record id, absent before the first append |
 | `lost` | Newest Record id lost with the log |
+| `watched` | The notifiers with a [watch](#watches) that no append followed yet |
 
 The Stream retains its original `ret`, even when another Store uses different settings.
 A higher `v` returns `FORMAT_TOO_NEW`.
@@ -141,6 +144,31 @@ that stopped with its runtime. Such a task fails the appends that wait in its qu
 callers on other runtimes. The Store returns `STORE_UNAVAILABLE` for them, and a `StreamRuntime`
 reports that as `STORE_CORRUPT`, because a Store must not give up an append. Two Stores keep no
 order between them: a late try of a dropped Store can still write after the appends of a new one.
+
+## Watches
+
+A Workflow run that waits for a Record leaves a watch on the Stream, and a notifier wakes the run
+after the next append. This release has only the part of the append. Every process that appends has
+a copy of the append script, so a process without this part would wake no run.
+
+A notifier id has 32 lowercase hexadecimal characters. `watched` in `:meta` has the ids of the
+notifiers with a watch that no append followed yet, one after the other with no separator. Right
+before the first `XADD` of a request, the append script does this for each id in `watched`:
+
+1. It adds the Stream to the outbox of the bucket. The member is the notifier id and then the Stream
+   id. Every score is 0, so a notifier gets its members with `ZRANGEBYLEX`.
+2. It publishes the number of the bucket, as decimal text, on the channel
+   `<prefix>:due:<notifier id>`.
+
+Then it removes `watched`. An append that writes no Record, such as a repeated one, leaves `watched`
+as it is. If Redis refuses that first `XADD`, the outbox has a Stream with no new Record. So a
+notifier that takes a Stream out of the outbox writes its id into `watched` again if it still has a
+watch there. It does both in one script, because an append between the two would wake no run.
+
+The first try of an append doesn't have the outbox among its keys, because Redis refuses a script
+with a key that doesn't exist while [its slot migrates](#cluster-migration). If the Stream has
+watches, that try writes only its number and gets the error `WATCHED`. The Store then tries again
+immediately with the outbox.
 
 ## Log and offsets
 
@@ -288,8 +316,9 @@ The next append records the lost offset in `lost` and writes after it.
 Reads at or above `lost` can continue.
 This detects a lost log. It does not detect arbitrary entry deletion.
 
-Loss of `:producers`, `:meta`, the window of a Store or `<prefix>:{<prefix>/buckets}` is not
-detected.
+Loss of `:producers`, `:meta`, the window of a Store, an outbox or `<prefix>:{<prefix>/buckets}` is
+not detected.
+After the loss of an outbox, no append wakes the runs whose Streams it had.
 Without the count, a Store with another `buckets` can record its own and look for each Stream in
 another bucket.
 Stale attempts and duplicate batches can be accepted.
@@ -310,9 +339,10 @@ and expiry unchanged. Only the try key of the Store has its new number and expir
 
 `tests/store/acl.rs` checks these exact command lists.
 
-- A Producer creates and appends. Its user needs the keys `~<prefix>:*` and the commands
-  `+evalsha +script|load +time +hmget +hget +hset +get +set +pexpireat +xadd +xrange`. With
-  the `wait` option it also needs `+wait`.
+- A Producer creates and appends. Its user needs the keys `~<prefix>:*`, the channels `&<prefix>:*`
+  and the commands `+evalsha +script|load +time +hmget +hget +hset +hdel +get +set +pexpireat +xadd
+  +xrange +zadd +publish`. With the `wait` option it also needs `+wait`. An append checks the rights
+  for `+hdel`, `+zadd`, `+publish` and the channels also when the Stream has no watch.
 - A Reader reads and describes. Its user needs the keys `%R~<prefix>:*` and the commands
   `+evalsha_ro +script|load +time +hmget +xrange +get`. A read that waits also needs `+xread`.
 - On a Redis Cluster, each user also needs `+cluster|slots +asking` on every node.
@@ -334,7 +364,8 @@ the key of its try number doesn't exist yet.
 A read returns `STORE_UNAVAILABLE` until migration permits it. An append waits, and the later
 appends to its Stream wait behind it. The rejected script writes nothing.
 Keep migrations short, since no new Store can append to a Stream of the bucket until then.
-A Store whose keys all exist on one node can still append.
+A Store whose keys all exist on one node can still append. An append to a Stream with
+[watches](#watches) also needs the outbox of the bucket.
 Until a Store has found the count of buckets, each of its calls first reads or writes
 `<prefix>:{<prefix>/buckets}`. While the shard of that key is down, a new Store can't serve a
 Stream on any shard.

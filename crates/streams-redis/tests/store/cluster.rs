@@ -5,8 +5,8 @@
 use crate::{
     reads::{page, until_blocked, waiting},
     support::{
-        Cluster, NoRequestId, Redis, Rng, append, base, bucket, create, describe, keys, read,
-        reason, runtime, seeds, standalone, store_keys, workflow_append,
+        Cluster, NOTIFIERS, NoRequestId, Redis, Rng, append, base, bucket, create, describe, keys,
+        outbox, read, reason, runtime, seeds, standalone, store_keys, watch, workflow_append,
     },
 };
 use futures_util::FutureExt;
@@ -348,6 +348,48 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     let all = store.read_records(&read("s", &[])).await.unwrap();
     assert_eq!(all.records.len(), 6);
     assert_eq!(all.records.last().unwrap().offset, newest.last_offset);
+}
+
+// The test above has the appends to a Stream with no watch, which go on.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Redis"]
+async fn an_append_to_a_watched_stream_waits_for_the_outbox_while_its_slot_migrates() {
+    let cluster = Cluster::start().await;
+    let mut options = cluster.options();
+    // The cluster connection tries a call again for most of this time.
+    options.response_timeout = Duration::from_secs(1);
+    let store = runtime(options);
+    store.create_no_id(&create("s")).await.unwrap();
+    store.append_no_id(&append("s", &[b"a"])).await.unwrap();
+    let [meta, log, producers] = keys(PREFIX, "s");
+    let migration = Migration::start(&cluster, &meta).await;
+    let mut admin = migration.source.admin().await;
+    watch(&mut admin, PREFIX, "s", &NOTIFIERS[..1]).await;
+
+    // The first try learns of the watch. Redis refuses the next one, because it would make a key.
+    let (before, tries) = (
+        store.describe_stream(&describe("s")).await,
+        cluster.scripts(),
+    );
+    let second = append("s", &[b"b"]);
+    let mut waits = Box::pin(store.append_no_id(&second));
+    assert!(waits.as_mut().now_or_never().is_none());
+    cluster.until_scripts(tries + 3).await;
+    assert!(waits.as_mut().now_or_never().is_none());
+    assert_eq!(store.describe_stream(&describe("s")).await, before);
+
+    let tries = store_keys(&mut admin, PREFIX, "s", "tries").await;
+    let window = store_keys(&mut admin, PREFIX, "s", "window").await;
+    let target = migration.target;
+    migration
+        .move_keys(&[&meta, &log, &producers, &tries[0], &window[0]])
+        .await;
+    migration.finish().await;
+    waits.await.unwrap();
+    let mut due = redis::cmd("ZRANGE");
+    due.arg(outbox(PREFIX, "s")).arg(0).arg(-1);
+    let due: Vec<String> = due.query_async(&mut target.admin().await).await.unwrap();
+    assert_eq!(due, [format!("{}s", NOTIFIERS[0])]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -467,7 +467,7 @@ async fn rejected_writes_leave_the_stream_and_its_expiries_intact() {
         cmd.arg("SETUSER").arg("writer").arg(rules);
         cmd
     };
-    writer(&["on", ">local-test", "~*", "+@all", "-pexpireat"])
+    writer(&["on", ">local-test", "~*", "&*", "+@all", "-pexpireat"])
         .query_async::<()>(&mut admin)
         .await
         .unwrap();

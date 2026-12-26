@@ -277,6 +277,30 @@ pub(crate) fn keys(prefix: &str, stream_id: &str) -> [String; 3] {
     ["meta", "log", "producers"].map(|part| format!("{}:{part}", base(prefix, stream_id)))
 }
 
+/// The ids of two notifiers, as `docs/redis.md` gives their form.
+pub(crate) const NOTIFIERS: [&str; 2] = [
+    "0123456789abcdef0123456789abcdef",
+    "fedcba9876543210fedcba9876543210",
+];
+
+/// Writes the notifiers that have watches on a Stream, as a read that leaves a watch will do.
+pub(crate) async fn watch(
+    admin: &mut impl ConnectionLike,
+    prefix: &str,
+    stream_id: &str,
+    notifiers: &[&str],
+) {
+    let [meta, ..] = keys(prefix, stream_id);
+    let mut watched = redis::cmd("HSET");
+    watched.arg(meta).arg("watched").arg(notifiers.concat());
+    let _: i64 = watched.query_async(admin).await.unwrap();
+}
+
+/// Returns the outbox of the bucket of a Stream, as `docs/redis.md` gives it.
+pub(crate) fn outbox(prefix: &str, stream_id: &str) -> String {
+    format!("{prefix}:{{{prefix}/{}}}:outbox", bucket(stream_id))
+}
+
 /// Returns the keys of one kind, `tries` or `window`, of the Stores that appended to a Stream.
 pub(crate) async fn store_keys(
     admin: &mut impl ConnectionLike,
