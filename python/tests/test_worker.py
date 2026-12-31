@@ -106,7 +106,7 @@ async def test_a_workflow_writes_through_core_to_redis(redis: Redis):
             ("workflow 3", by_later_task),
         ]
 
-        # A replay takes the flush answers from History, so even an empty Store works.
+        # Replay uses flush results from History and should succeed with an empty Store.
         history = await handle.fetch_history()
         empty = RedisStreamStore(redis.url, key_prefix=f"test-{uuid.uuid4()}")
         for replay_config in (config, StreamConfig([empty])):

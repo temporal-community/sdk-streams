@@ -225,14 +225,14 @@ impl RedisStore {
     }
 }
 
-/// A Store call that Python awaits. It's empty once the call ended or Python dropped it.
+/// A pending Store call. The slot is empty after completion or cancellation.
 type Slot<Call> = Mutex<Option<Pin<Box<Call>>>>;
 
 fn lock<Call>(slot: &Slot<Call>) -> MutexGuard<'_, Option<Pin<Box<Call>>>> {
     slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Polls the call of a slot, and empties the slot when the call ends. An empty slot gives `None`.
+/// Polls the pending call and clears the slot on completion. Returns `None` for an empty slot.
 fn poll_call<Call: Future>(
     slot: &Slot<Call>,
     context: &mut Context<'_>,
@@ -246,7 +246,7 @@ fn poll_call<Call: Future>(
     Poll::Ready(Some(output))
 }
 
-/// The done callback of the future of a Store call, which drops the call.
+/// The done callback of a Python future. It drops the pending Store call.
 #[pyclass(frozen)]
 struct DropCall {
     drop_call: Box<dyn Fn() + Send + Sync>,
@@ -280,8 +280,7 @@ impl RedisStore {
         })?;
         let call = Box::pin(operation(self.runtime.clone(), request));
         let slot = Arc::new(Mutex::new(Some(call)));
-        // The first poll runs at the call, in the runtime, so an append takes its place in the
-        // queue of its Stream in the order of the calls.
+        // Poll synchronously inside the runtime to queue appends in Python call order.
         let first = {
             let _inside = runtime.enter();
             poll_call(&slot, &mut Context::from_waker(Waker::noop()))
@@ -292,7 +291,6 @@ impl RedisStore {
                 Poll::Ready(response) => response,
                 Poll::Pending => poll_fn(|context| poll_call(&polled, context)).await,
             };
-            // Python dropped the call, so nobody reads this answer.
             let Some(response) = response else {
                 return Err(CancelledError::new_err(()));
             };
@@ -300,8 +298,8 @@ impl RedisStore {
             let response = response.map_err(stream_error)?.encode_to_vec();
             Ok(Python::attach(|py| PyBytes::new(py, &response).unbind()))
         })?;
-        // `future_into_py` sends a cancel to the call through a task of its own, and these tasks
-        // run in any order. The done callbacks run on the event loop in the order of the cancels.
+        // `future_into_py` schedules cancellations on separate tasks that can run out of order.
+        // Use event loop callbacks to drop calls in cancellation order.
         let drop_call = Box::new(move || drop(lock(&slot).take()));
         future.call_method1("add_done_callback", (DropCall { drop_call },))?;
         Ok(future)

@@ -252,15 +252,15 @@ impl NoRequestId for StreamRuntime {
         &self,
         request: &AppendRecordsRequest,
     ) -> Result<AppendRecordsResponse, AppendError> {
-        // The Store sends an append again through an outage, so without this limit a test waits
-        // forever on an outage that it doesn't expect.
+        // Bound the wait because the Store retries appends indefinitely during an unexpected
+        // outage.
         let appended = self.append_records(request, "");
         let appended = tokio::time::timeout(Duration::from_secs(60), appended).await;
         appended.expect("the append got no answer")
     }
 }
 
-/// Returns the start of each key of a Stream, as `docs/redis.md` gives it.
+/// Returns the common key prefix for a Stream as specified in `docs/redis.md`.
 fn base(prefix: &str, stream_id: &str) -> String {
     let id = stream_id.replace('%', "%25").replace('}', "%7D");
     format!("{prefix}:{{{id}}}")
@@ -271,7 +271,7 @@ pub(crate) fn keys(prefix: &str, stream_id: &str) -> [String; 3] {
     ["meta", "log", "producers"].map(|part| format!("{}:{part}", base(prefix, stream_id)))
 }
 
-/// Returns the keys of one kind, `tries` or `window`, of the Stores that appended to a Stream.
+/// Returns the `tries` or `window` keys for all Stores that appended to a Stream.
 pub(crate) async fn store_keys(
     admin: &mut impl ConnectionLike,
     prefix: &str,
@@ -292,7 +292,7 @@ pub(crate) struct Snapshot {
     producers: BTreeMap<Vec<u8>, Vec<u8>>,
     log: redis::Value,
     expiries: [i64; 3],
-    /// The window of each Store and its expiry, by key.
+    /// The window of each Store and its expiry time, by key.
     windows: BTreeMap<String, (Vec<u8>, i64)>,
 }
 
@@ -343,7 +343,7 @@ pub(crate) fn client(id: &str) -> Producer {
     }
 }
 
-/// Returns the append of one Record at the place `sequence` of a Workflow Task attempt.
+/// Builds an append of one Record at position `sequence` within a Workflow Task attempt.
 pub(crate) fn workflow_append(
     started_event_id: i64,
     sequence: i64,
@@ -356,7 +356,7 @@ pub(crate) fn workflow_append(
     }
 }
 
-/// Returns the Producer of a Workflow Task, at the attempt that started at `started_event_id`.
+/// Builds a Workflow Task Producer for the attempt starting at `started_event_id`.
 pub(crate) fn workflow(started_event_id: i64) -> Producer {
     Producer {
         kind: Some(Kind::Workflow(WorkflowProducer {
@@ -456,34 +456,35 @@ pub(crate) fn seeds(count: u64) -> Vec<u64> {
 }
 
 /// A TCP proxy between a Store and a Redis server. It can lose the reply of a script after Redis
-/// ran it, which is the fault of a connection that drops at the wrong moment. It can also hold
-/// script calls, and refuse every connection as a server that is down.
+/// runs it to simulate a connection failure after execution. It can also delay script calls or
+/// reject connections to simulate an outage.
 pub(crate) struct Proxy {
     pub(crate) port: u16,
     hooks: Arc<Hooks>,
-    /// The bytes of the last script call, so a test can send it again as its client would.
+    /// Bytes of the last script call for replay over a new connection.
     last_script: Arc<parking_lot::Mutex<Vec<u8>>>,
     accept: tokio::task::JoinHandle<()>,
 }
 
-/// What a test sets and sees of the proxies that share it.
+/// Controls and counters shared by the proxies in a test.
 struct Hooks {
     /// Whether the next script call loses its reply.
     lose: AtomicBool,
     /// The number of script calls that reached a proxy.
     scripts: watch::Sender<usize>,
-    /// The number of script calls that go on to Redis. The later ones wait.
+    /// Number of script calls to forward to Redis before blocking.
     passed: watch::Sender<usize>,
     server: watch::Sender<Server>,
     /// The number of connections that a proxy closed while down.
     refused: watch::Sender<usize>,
     /// The number of relayed connections that ended.
     closed: watch::Sender<usize>,
-    /// The number of replies that came from Redis, also those that a proxy lost.
+    /// The number of reads from Redis, including the ones that a proxy discarded. One read can have
+    /// several replies.
     replies: watch::Sender<usize>,
 }
 
-/// Whether the proxies relay to Redis, or close every connection as a server that is down does.
+/// Whether the proxies forward requests or close all connections.
 #[derive(Clone, Copy, PartialEq)]
 enum Server {
     Up,
@@ -560,13 +561,12 @@ impl Proxy {
         );
     }
 
-    /// Lets the first `count` script calls through, counted from the start of the proxy. The
-    /// later ones wait at the proxy.
+    /// Forwards the first `count` script calls since startup and blocks the rest.
     pub(crate) fn pass(&self, count: usize) {
         self.hooks.passed.send_replace(count);
     }
 
-    /// Closes every connection until `up`, as a server that is down does.
+    /// Closes all connections until the test calls `up`.
     pub(crate) fn down(&self) {
         self.hooks.server.send_replace(Server::Down);
     }
@@ -614,7 +614,7 @@ impl Drop for Proxy {
     }
 }
 
-/// Sends the bytes of a command to the Redis at `port` on a new connection, and returns its reply.
+/// Sends a command to Redis at `port` over a new connection and returns the reply.
 pub(crate) async fn send_raw(port: u16, command: &[u8]) -> redis::Value {
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -647,8 +647,8 @@ async fn relay(
     let requests = async {
         let (mut chunk, mut tail) = ([0; 16 * 1024], Vec::new());
         while let Ok(read @ 1..) = from_client.read(&mut chunk).await {
-            // A read can have several pipelined commands, and a header can start in the read
-            // before. The tail is one byte short of a header, so no header counts twice.
+            // A read can contain several commands or only part of a header. Retain one byte less
+            // than a full header to count each header once across reads.
             let seen = [&tail[..], &chunk[..read]].concat();
             let header = b"\r\nEVALSHA";
             let scripts = seen
@@ -658,7 +658,8 @@ async fn relay(
             tail = seen[seen.len().saturating_sub(header.len() - 1)..].to_vec();
             if scripts > 0 {
                 *last_script.lock() = chunk[..read].to_vec();
-                // A call that waits here came before the test asked to lose a reply.
+                // Read the flag before the wait below. A call that is blocked there arrived before
+                // the test asked to drop a reply, so it keeps its reply.
                 if hooks.lose.swap(false, Ordering::SeqCst) {
                     cut.store(true, Ordering::SeqCst);
                 }
@@ -686,7 +687,7 @@ async fn relay(
         }
     };
     let mut server = hooks.server.subscribe();
-    // A relay that wakes after `down` forwards nothing more, so a test knows what reached Redis.
+    // Stop forwarding after `down` so the test can tell which requests reached Redis.
     tokio::select! {
         biased;
         _ = server.wait_for(|server| *server == Server::Down) => {}

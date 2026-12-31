@@ -39,16 +39,16 @@ pub struct RedisStore {
     appends: Arc<Queues>,
 }
 
-/// The settings of a Store and its connections, which the senders of its appends share.
+/// The settings and connections of a Store, which its senders share.
 pub(crate) struct Link {
     pub(crate) settings: Settings,
     conns: OnceCell<Connections>,
 }
 
 impl RedisStore {
-    /// Creates a Store. It fails for a `response_timeout` of zero, for another time of the options
-    /// below 1 ms, and for a wait for replicas whose timeout isn't more than 100 ms below the
-    /// `response_timeout`. The Store connects at its first call, so creating it needs no server.
+    /// Creates a Store, which connects at its first call. Returns an error if `response_timeout` is
+    /// zero, if `retention` or `wait.timeout` is below 1 ms, or if `response_timeout` isn't more
+    /// than 100 ms above `wait.timeout`.
     pub fn new(options: RedisStoreOptions) -> Result<Self, RedisStoreError> {
         let link = Link {
             settings: options.try_into()?,
@@ -99,10 +99,10 @@ impl RedisStore {
         })
     }
 
-    // The request key comes from the call, so every try of the call has the same one.
+    // Generate the request key once to reuse it on retries.
     fn batch(&self, request: &AppendRecordsRequest, request_id: &str) -> RedisStoreResult<Batch> {
-        // The script reads the Records of each call by their count, so a call with none would
-        // take the arguments of the next call of its request.
+        // The script expects a first Record. An empty batch could make it read arguments from the
+        // next append.
         if request.records.is_empty() {
             return Err(RedisStoreError::Invalid(
                 "The batch has no Record".to_string(),
@@ -110,7 +110,7 @@ impl RedisStore {
         }
         let producer = request.producer.as_ref().unwrap_or(&NO_PRODUCER);
         let (field, attempt) = producer_keys(producer)?;
-        // The sender makes the keys itself, so this only refuses an empty Stream id.
+        // Validate the Stream id here. The sender builds its own keys.
         self.keys(&request.stream_id)?;
         let bodies = request.records.iter().map(|record| {
             let body = record.body.as_ref().ok_or_else(|| {
@@ -254,8 +254,8 @@ impl StreamStore for RedisStore {
         Box::pin(self.create(request, request_id))
     }
 
-    // The call takes its place in the queue of its Stream before it returns, so the Store writes
-    // the calls in their order.
+    // Queue before returning the future to preserve call order even if callers await futures out
+    // of order.
     fn append_records<'a>(
         &'a self,
         request: &'a AppendRecordsRequest,

@@ -35,22 +35,25 @@ client = await Client.connect(
 
 A Worker of this client uses the same Store for its Activities and Workflows.
 
-`append_records` takes the append at the call, before it's awaited, so the appends to one Stream
-reach Redis in the order of the calls. Through an outage the Store sends an append again with the
-same request key, so the append waits until Redis answers. Each try sends only the appends that
-aren't cancelled, so a cancelled append is written only when a try that held it ran. A cancel
-reaches the Store once the coroutine of the call runs. Those cancels reach it in the order they're
-made, so appends cancelled from the newest back never leave a later append written without the
-earlier ones. A coroutine that is cancelled or closed before it starts still has its append written.
-The SDK awaits each coroutine as soon as it makes it, so it isn't affected. Redis refuses a try that
-lands after a later try of the same Store. A create, a read or a describe raises `STORE_UNAVAILABLE`
-instead.
+`append_records` queues the append before it returns the coroutine. The Store writes the appends to
+a Stream in call order, even if you await them in a different order.
+
+During an outage, a create, a read or a describe fails with `STORE_UNAVAILABLE`. An append stays
+pending instead, and the Store retries it with the same request key. Each request has a number, and
+Redis rejects a request that arrives after one with a higher number from the same Store. So a
+delayed request can't write out of order.
+
+If you cancel an append whose coroutine has started, the Store stops retrying it. Redis can still
+complete a request in progress. Cancellations reach the Store in the order that you make them, so
+appends that are cancelled from the newest to the oldest leave no gap. If a coroutine is closed or
+cancelled before it starts, its append is still written. The SDK awaits each coroutine immediately,
+so this doesn't affect it.
 
 ## Options
 
 `None` uses the default. Counts and durations must be positive.
-`retention` and `wait_timeout` must be at least 1 ms, and `wait_timeout` must be more than
-100 ms below `response_timeout`.
+`retention` and `wait_timeout` must be at least 1 ms.
+`response_timeout` must exceed `wait_timeout` by more than 100 ms.
 
 | Option | Default | Use |
 |---|---|---|
@@ -59,7 +62,7 @@ instead.
 | `key_prefix` | `temporal-streams` | The prefix of every key |
 | `retention` | 7 days | How long a Stream stays after its create or its last written batch |
 | `fence` | `False` | Refuse a write of an earlier attempt of a Producer |
-| `resend_window` | 16 | How many of its batches on a Stream the Store remembers by request id |
+| `resend_window` | 16 | How many recent batches of each Stream the Store remembers by request id |
 | `response_timeout` | 5 s | How long a call waits for Redis |
 | `wait_replicas` | none | The replicas that must have a write, with `WAIT` |
 | `wait_timeout` | 1 s | How long a write waits for its replicas |
@@ -68,9 +71,10 @@ instead.
 
 The URL sets the credentials and TLS. A Redis key has no Temporal namespace, so give each
 namespace its own `key_prefix`. A Stream keeps the `retention` of the Store that created it.
-An append with a remembered request id writes nothing. An append of a Workflow writes only the
-Records that the Store didn't write before for its Workflow Task attempt. An append of a client or
-an Activity that another Store sends again is written again.
+An append with a request id that is still in the `resend_window` returns the original offset and
+adds no Records. For a Workflow append, the Store also skips the Records that are already written
+for the same Workflow Task attempt. Retrying a client or Activity append on another Store can
+duplicate its Records.
 `crates/streams-redis/docs/redis.md` describes what the Store keeps in Redis, and the access that
 its Redis user needs.
 

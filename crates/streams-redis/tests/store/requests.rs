@@ -13,7 +13,7 @@ use temporalio_streams_redis::{
 };
 
 /// Returns a runtime with no batch limits, as a lang bridge has it. Its Store uses a port with no
-/// server, so a read that passes the checks fails with `STORE_UNAVAILABLE`, and an append waits.
+/// server, so a valid read fails with `STORE_UNAVAILABLE` and a valid append stays pending.
 fn no_server() -> StreamRuntime {
     let options = standalone(format!("redis://127.0.0.1:{}", free_port()));
     let store = RedisStore::new(options).unwrap();
@@ -150,8 +150,8 @@ async fn a_bad_request_fails_before_the_store_calls_redis() {
         assert_eq!(result, Err(error));
     }
 
-    // The largest valid values pass each check, so the call gets to Redis. A check refuses an
-    // append at the call, so the append is still pending.
+    // The largest valid values must pass validation. An invalid append would fail immediately
+    // instead of waiting for Redis.
     let longest_wait = ReadRecordsRequest {
         wait: Some(prost_types::Duration {
             seconds: 315_576_000_000,
@@ -171,7 +171,7 @@ async fn a_bad_request_fails_before_the_store_calls_redis() {
     assert!(appended.is_none(), "{appended:?}");
 }
 
-// The runtime refuses an empty batch first, so only a direct call reaches the check of the Store.
+// Call the Store directly because the runtime rejects empty batches before they reach it.
 #[tokio::test]
 async fn a_direct_append_with_no_record_fails_at_its_call() {
     let options = standalone(format!("redis://127.0.0.1:{}", free_port()));

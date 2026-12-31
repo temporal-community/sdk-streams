@@ -28,8 +28,8 @@ class RedisStreamStore(temporalio.streams.StreamStore):
 
     A failed call raises :py:class:`temporalio.streams.StreamError`. A failure
     of Redis or of the Store's setup, such as a wrong password, has the reason
-    ``STREAM_ERROR_REASON_STORE_UNAVAILABLE``. An append waits through such a
-    failure instead, since the Store sends it again with the same request key.
+    ``STREAM_ERROR_REASON_STORE_UNAVAILABLE``. An append stays pending instead,
+    while the Store retries it with the same request key.
 
     A Redis key has no Temporal namespace, so a Stream id is unique in one Redis
     and key prefix. Give each namespace its own ``key_prefix`` to keep their
@@ -78,22 +78,23 @@ class RedisStreamStore(temporalio.streams.StreamStore):
                 a client or an Activity.
             fence: Whether the Store refuses a write from an earlier attempt of a
                 Producer, with ``STREAM_ERROR_REASON_FENCED``, once a later
-                attempt of it has written to the Stream. An append that is still
-                in the ``resend_window`` returns its original offset instead. Give
-                each Store that appends to a Stream the same value, or an append of
-                an earlier Workflow Task attempt can be written twice.
-            resend_window: How many of its newest batches on each Stream this
-                Store remembers by their request ids, 16 by default. An append with
-                a remembered request id writes nothing and returns the offset of the
-                first write. A request to Redis has at most this many appends.
-            response_timeout: How long a call waits for Redis to respond, 5 seconds
-                by default.
+                attempt writes to the Stream. An append with a request id that is
+                still in the ``resend_window`` returns its original offset, even
+                after a newer attempt writes. Use the same setting for all Stores
+                that write to a Stream, to avoid duplicate Records from older
+                Workflow Task attempts.
+            resend_window: How many recent batches of each Stream this Store
+                remembers by request id, 16 by default. An append with a remembered
+                request id returns the original offset and adds no Records. A
+                request to Redis has at most this many appends.
+            response_timeout: How long to wait for each Redis response, 5 seconds
+                by default. An append can take longer, since the Store retries it.
             wait_replicas: The number of replicas that must have a write before
                 its call succeeds, with the Redis command ``WAIT``. By default a
                 write waits for none, and a failover can lose it.
             wait_timeout: How long a write waits for those replicas, 1 second by
-                default, and more than 100 ms below ``response_timeout``, since
-                Redis ends a wait at its next timer tick, up to 100 ms later.
+                default. ``response_timeout`` must be more than 100 ms above it,
+                since Redis ends a wait at its next timer tick, up to 100 ms late.
             max_blocking_connections: Maximum number of calls that block on Redis
                 at a time, each on its own connection, 256 by default. It holds
                 for the reads of one Redis node that wait for a Record, and again
@@ -141,13 +142,15 @@ class RedisStreamStore(temporalio.streams.StreamStore):
         request_id: str,
         context: temporalio.streams.StreamStoreCallContext,
     ) -> CoroutineType[Any, Any, AppendRecordsResponse]:
-        """See base class.
+        """Queue an append and return a coroutine for its result.
 
-        The Store takes the append at the call, so it writes the appends to a Stream
-        in the order of the calls, also of calls that are awaited later. A cancelled
-        append is written only when a try that held it ran. A cancel reaches the Store
-        once the returned coroutine runs, in the order of the cancels. A coroutine that
-        is cancelled or closed before it starts still has its append written.
+        The Store writes the appends to a Stream in call order, even if you await
+        the coroutines in a different order.
+
+        If you cancel a coroutine that has started, the Store stops retrying its
+        append. Redis can still finish a request in progress. Cancellations reach
+        the Store in the order that you make them. If a coroutine is closed or
+        cancelled before it starts, its append is still written.
         """
         response = self._store.append_records(request.SerializeToString(), request_id)
 

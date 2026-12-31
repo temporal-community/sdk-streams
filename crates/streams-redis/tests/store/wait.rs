@@ -55,8 +55,8 @@ async fn a_write_waits_for_its_replicas() {
     first.append_no_id(&append("s", &[b"a"])).await.unwrap();
 
     replica.pause();
-    // The Store sends the append again until its replica has it. The first reply is lost, so the
-    // second try finds its write done on a new connection, and a third try shows that it waited.
+    // Check that retries still wait for replication on a new connection. Lose the first reply
+    // after the write. A third request shows that the second timed out waiting for the replica.
     let (batch, batch_id) = (append("s", &[b"b"]), "append-1");
     let tries = proxy.scripts();
     proxy.lose_next_reply();
@@ -98,7 +98,7 @@ async fn writes_wait_for_their_replicas_at_the_same_time() {
         store.create_no_id(&create(stream_id)).await.unwrap();
     }
     replica.pause();
-    // The Store sends the writes of one Stream one after the other, so these are of four Streams.
+    // Use four Streams because the Store serializes writes to each Stream.
     let writes = streams.map(|stream_id| {
         let store = store.clone();
         tokio::spawn(async move { store.append_no_id(&append(stream_id, &[b"x"])).await })
@@ -137,8 +137,8 @@ async fn a_write_that_waits_gets_a_usable_connection() {
     store.append_no_id(&append("s", &[b"c"])).await.unwrap();
 }
 
-// The sender of `s` takes `a` and `b` from the queue, then waits for the one connection, which
-// the append to `s2` holds.
+// Check cancellation while waiting for a connection. The append to `s2` holds the only connection
+// after the sender for `s` dequeues `a` and `b`.
 #[tokio::test]
 #[ignore = "needs Redis"]
 async fn a_call_dropped_while_its_request_waits_for_a_connection_is_not_written() {
@@ -171,7 +171,8 @@ async fn a_call_dropped_while_its_request_waits_for_a_connection_is_not_written(
     assert_eq!(data, [&b"warm"[..], b"x", b"a"]);
 }
 
-// Each try connects once while Redis is down. The Store's shared connection connects once more.
+// While Redis is down, each request to it opens one connection. The shared connection of the Store
+// connects one more time.
 #[tokio::test]
 #[ignore = "needs Redis"]
 async fn a_request_ends_once_its_callers_are_gone_while_redis_is_down() {
@@ -187,7 +188,7 @@ async fn a_request_ends_once_its_callers_are_gone_while_redis_is_down() {
     proxy.until_refused(2).await;
     drop(dropped);
     let next = store.append_records(&calls[1], "");
-    // Of three tries, two start after the drop, so the request of `b` has started.
+    // Three connection attempts allow for a pending retry and a reconnect before `b` starts.
     proxy.until_refused(proxy.refused() + 3).await;
     let last = store.append_records(&calls[2], "");
     let tries = proxy.scripts();
@@ -207,7 +208,7 @@ async fn a_request_whose_callers_are_gone_is_not_sent_again_for_its_replicas() {
     store.create_no_id(&create("s")).await.unwrap();
     store.append_no_id(&append("s", &[b"warm"])).await.unwrap();
     replica.pause();
-    // The first try writes the call, and its resend waits at the proxy.
+    // Block the retry at the proxy after the first request writes the batch.
     let tries = proxy.scripts();
     proxy.pass(tries + 1);
     let calls = [&b"gone-call"[..], b"later-call"].map(|data| by(client("c"), data));

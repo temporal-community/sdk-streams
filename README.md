@@ -32,17 +32,16 @@ The runtime takes the limits of a batch, which are settings of the Stream config
 calls the Store. The Store has none. The crate exports the trait, the runtime, their errors and the
 protos, so you don't need another crate.
 
-The Store takes an append at the call, not at the first poll of its future, so call it inside a
-Tokio runtime. The task that sends the appends of a Stream runs on the runtime of the call that
-started it. If that runtime stops, the appends that wait for the task fail. The Store returns
-`STORE_UNAVAILABLE` for them, and the `StreamRuntime` reports that as `STORE_CORRUPT`.
-The Store writes the appends to one Stream in the order of the calls, and sends the appends that
-wait in one request. Through an outage it sends an append again with the same request key, so the
-future stays pending until Redis answers. Each try sends only the appends whose futures are still
-there, and a request with none left ends immediately. So a dropped append is written only when a try
-that held it ran. A try counts as sent once the Store hands it to the Redis client. Redis refuses a
-try that lands after a later try of the same Store. See
-[Appends](crates/streams-redis/docs/redis.md#appends).
+Call `append_records` inside a Tokio runtime. The Store queues the append before it returns the
+future. One task per Stream sends the queued appends in call order, several of them in one request.
+The task runs on the runtime of the append that started it. If that runtime stops, the queued
+appends fail with `STORE_UNAVAILABLE`, and the `StreamRuntime` reports that as `STORE_CORRUPT`.
+
+During an outage, the Store retries the pending appends with the same request keys, so their futures
+stay pending until Redis answers. If a caller drops a future, the Store stops retrying its append.
+The Redis client can still complete a request that it already has. Each request has a number, and
+Redis rejects a request that arrives after one with a higher number from the same Store. So a
+delayed request can't write out of order. See [Appends](crates/streams-redis/docs/redis.md#appends).
 
 | Option | Default | Use |
 |---|---|---|
@@ -50,7 +49,7 @@ try that lands after a later try of the same Store. See
 | `key_prefix` | `temporal-streams` | The prefix of every key |
 | `retention` | 7 days | How long a Stream stays after its create or its last written batch |
 | `fence` | `Fence::Off` | Whether a write of an earlier attempt of a Producer is refused |
-| `resend_window` | 16 | How many of its batches on a Stream the Store remembers by request id |
+| `resend_window` | 16 | How many recent batches of each Stream the Store remembers by request id |
 | `response_timeout` | 5 s | How long a call waits for Redis |
 | `wait` | none | The replicas that each write waits for, with `WAIT`, and for how long |
 | `max_blocking_connections` | 256 | The reads and the writes that can block at a time |
@@ -60,11 +59,12 @@ TLS and verifies the server against the root certificates of the system. A priva
 through the `SSL_CERT_FILE` variable, and the Store can't send a client certificate.
 
 Counts must be positive. `retention` and `wait.timeout` must be at least 1 ms.
-`response_timeout` must be positive, and more than 100 ms above `wait.timeout`. A Stream keeps
-its original retention.
-An append with a remembered request id writes nothing. An append of a Workflow writes only the
-Records that the Store didn't write before for its Workflow Task attempt. An append of a client or
-an Activity that another Store sends again is written again.
+`response_timeout` must be positive and exceed `wait.timeout` by more than 100 ms.
+A Stream keeps its original retention.
+An append with a request id that is still in the `resend_window` returns the original offset and
+adds no Records. For a Workflow append, the Store also skips the Records that are already written
+for the same Workflow Task attempt. Retrying a client or Activity append on another Store can
+duplicate its Records.
 See the [operator guide](crates/streams-redis/docs/redis.md) for access, persistence and storage.
 
 Workflow code can append to a Stream of this Store, but it can't read one yet.

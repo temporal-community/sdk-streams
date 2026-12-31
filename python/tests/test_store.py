@@ -124,8 +124,8 @@ async def test_appends_awaited_in_any_order_keep_the_order_of_the_calls(redis: R
 
 
 async def test_appends_cancelled_newest_first_leave_no_gap(redis: Redis):
-    # Core cancels appends newest first, one callback each, while the Store writes the oldest.
-    # A drop out of order leaves a gap in only some rounds, so it runs 40.
+    # Check that appends cancelled from newest to oldest, as Core does it, leave no gap.
+    # A race with the sender shows up in only some rounds, so the test runs 40.
     store = new_store(redis)
     loop = asyncio.get_running_loop()
     for run in range(40):
@@ -149,7 +149,7 @@ async def test_appends_cancelled_newest_first_leave_no_gap(redis: Redis):
         for call in reversed(calls):
             loop.call_soon(call.cancel)
         await asyncio.gather(*calls, return_exceptions=True)
-        # No try of a cancelled append writes after this one.
+        # After this append, Redis rejects a delayed request of a cancelled append.
         end = AppendRecordsRequest(
             stream_id=stream_id, producer=CLIENT, records=[body(b"end")]
         )

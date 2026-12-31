@@ -24,11 +24,11 @@ use temporalio_streams_redis::{
     record::StoreLimits,
 };
 
-/// The batches that a Store of a run remembers for a Stream. They're few, so that a seed passes
-/// the edge of a window often.
+/// The window sizes that a Store of a run can have. They're small, so that a seed often passes the
+/// edge of a window.
 const WINDOWS: [usize; 2] = [2, 3];
 /// The calls of one seed. All the Producers share them, so more Producers need more calls for a
-/// seed to append again as often from one attempt.
+/// seed to exercise repeated appends from the same attempt.
 const STEPS: usize = 160;
 const STREAMS: [&str; 2] = ["a}{%é", "b"];
 
@@ -73,12 +73,12 @@ async fn run_seeds<C: ConnectionLike + Clone>(
 
 type AttemptKey = [u8; ATTEMPT_KEY_LEN];
 
-/// What a Stream has of one attempt of a Workflow Producer.
+/// Expected state for one Workflow Task attempt on a Stream.
 struct Written {
     /// The positions of the first and the last Record.
     first: i64,
     last: i64,
-    /// The answer of the batch that ends at the last position.
+    /// Result of the batch ending at the last written position.
     answer: AppendRecordsResponse,
 }
 
@@ -100,8 +100,7 @@ struct Known {
     /// The offset up to which the log lost its Records, or empty.
     lost: Vec<u8>,
     writers: HashMap<WriterId, Writer>,
-    /// The request id and the answer of the newest batches of each Store of the run, the newest
-    /// first.
+    /// Recent request ids and results by Store, newest first.
     windows: [VecDeque<(String, AppendRecordsResponse)>; 2],
 }
 
@@ -141,7 +140,7 @@ enum Expected {
     Unchanged(Answer),
     /// The answer, of a call that writes.
     Written(Answer),
-    /// A batch with Records that the Store writes, at offsets that only the Store knows.
+    /// A batch whose offsets the test can learn only after the Store writes it.
     NewBatch,
 }
 
@@ -205,8 +204,8 @@ impl<C: ConnectionLike> Run<C> {
                 let store = format!("a Store with fence {fence:?} and window {window}");
                 format!("seed {seed}, step {step}, {store}, {call:?}")
             };
-            // The Store sends the appends that wait together in one request, so the rules also hold
-            // between the calls of one script.
+            // Queue appends together to check that the same rules hold within a single script
+            // call.
             if self.rng.chance(20) {
                 let stream_id = self.rng.pick(&STREAMS).to_string();
                 let count = 2 + self.rng.below(4);
@@ -221,7 +220,7 @@ impl<C: ConnectionLike> Run<C> {
                 for ((request, request_id), result) in calls.into_iter().zip(results) {
                     let call = Call::Append(request, request_id);
                     let (answer, context) = (answer(result, Answer::Appended), context(&call));
-                    // The other calls of the request change the keys, so only the answer counts.
+                    // Other appends can change the same keys, so check only this result.
                     match self.expected(&call, via) {
                         Expected::Unchanged(wanted) | Expected::Written(wanted) => {
                             assert_eq!(answer, wanted, "{context}");
@@ -311,8 +310,7 @@ impl<C: ConnectionLike> Run<C> {
         });
         let records = records.collect();
         let recent = &self.sent[self.sent.len().saturating_sub(8)..];
-        // Some batches come from an attempt that wrote before, as a Workflow Task appends many
-        // times.
+        // Reuse attempts to exercise multiple appends from the same Workflow Task.
         let producer = match !recent.is_empty() && self.rng.chance(50) {
             true => self.rng.pick(recent).0.producer.unwrap(),
             false => producer(&mut self.rng),
@@ -343,8 +341,7 @@ impl<C: ConnectionLike> Run<C> {
         append
     }
 
-    /// Returns the next position of the attempt, one that a replay sends again, or one after a
-    /// missing Record.
+    /// Returns the next position, a repeated position or a position that leaves a gap.
     fn next_sequence(&mut self, stream_id: &str, producer: &Producer) -> i64 {
         if !is_workflow(producer) {
             return 0;
@@ -359,7 +356,7 @@ impl<C: ConnectionLike> Run<C> {
         let written = writer.and_then(|writer| writer.written.get(&attempt));
         let last = written.map_or(0, |written| written.last);
         match self.rng.below(100) {
-            // The calls that wait together don't have their answers yet.
+            // Queued calls may still be waiting for their results.
             0..35 => sent + 1,
             35..65 => last + 1,
             65..90 => self.rng.pick(&Vec::from_iter(1..=last + 1)),
@@ -552,7 +549,7 @@ impl<C: ConnectionLike> Run<C> {
         }
     }
 
-    /// Checks the answer of a batch that a Store had to write, and records what it wrote.
+    /// Checks the append result and records the batch and offsets in the model.
     fn accept(&mut self, call: &Call, via: usize, answer: Answer, context: &str) {
         let (Call::Append(request, request_id), Answer::Appended(appended)) = (call, &answer)
         else {

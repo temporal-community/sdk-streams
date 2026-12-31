@@ -48,7 +48,7 @@ async fn each_append_starts_the_retention_again_and_that_of_the_window_of_its_st
     enum Call {
         Create,
         Append,
-        /// An append of two Records of a Workflow Task attempt, from this position.
+        /// An append of two Records that starts at this position of a Workflow Task attempt.
         Workflow(i64),
         Resend,
         RetryCreate,
@@ -79,7 +79,7 @@ async fn each_append_starts_the_retention_again_and_that_of_the_window_of_its_st
         let retention = ttl.as_millis().min(MAX_TTL) as i64;
         let mut wrote = (0, 0);
         let mut appends = 0;
-        // When the window of each Store that wrote expires.
+        // Track window expiry separately for each Store that wrote Records.
         let mut windows = BTreeMap::new();
         for (call, via) in [
             (Call::Create, 0),
