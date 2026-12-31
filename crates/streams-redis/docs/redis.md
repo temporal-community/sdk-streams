@@ -328,7 +328,8 @@ attempts or duplicate batches without detecting the loss.
 The loss of an outbox or of `<prefix>:{<prefix>/buckets}` is not detected either.
 After the loss of an outbox, no append wakes the runs whose Streams it had.
 Without the count, a Store with another `buckets` can record its own and look for each Stream in
-another bucket.
+another bucket. To repair that, stop the writers, `SET` the original count, and restart the Stores
+that have another count.
 Use `noeviction` and configure persistence and replication for the required loss tolerance.
 
 Malformed stored data of a Stream returns `STORE_CORRUPT`. Retrying cannot repair the data.
