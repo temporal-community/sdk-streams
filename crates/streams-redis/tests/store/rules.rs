@@ -2,6 +2,7 @@
 //! answered, states the rule of each call on that, and compares the whole answer.
 
 use crate::support::{Cluster, Redis, Rng, client, keys, seeds, snapshot, standalone};
+use futures_util::future::join_all;
 use prost::{Message, encoding::message::encoded_len};
 use redis::aio::ConnectionLike;
 use std::{
@@ -23,11 +24,11 @@ use temporalio_streams_redis::{
     record::StoreLimits,
 };
 
-/// The batches that a Store of a run remembers for a Producer. They're few, so that a seed passes
+/// The batches that a Store of a run remembers for a Stream. They're few, so that a seed passes
 /// the edge of a window often.
 const WINDOWS: [usize; 2] = [2, 3];
 /// The calls of one seed. All the Producers share them, so more Producers need more calls for a
-/// seed to pass the edge of a window as often.
+/// seed to append again as often from one attempt.
 const STEPS: usize = 160;
 const STREAMS: [&str; 2] = ["a}{%é", "b"];
 
@@ -72,10 +73,12 @@ async fn run_seeds<C: ConnectionLike + Clone>(
 
 type AttemptKey = [u8; ATTEMPT_KEY_LEN];
 
-/// A batch that the Store accepted, as it remembers one.
-struct Batch {
-    attempt: AttemptKey,
-    request_id: String,
+/// What a Stream has of one attempt of a Workflow Producer.
+struct Written {
+    /// The positions of the first and the last Record.
+    first: i64,
+    last: i64,
+    /// The answer of the batch that ends at the last position.
     answer: AppendRecordsResponse,
 }
 
@@ -83,7 +86,8 @@ struct Batch {
 #[derive(Default)]
 struct Writer {
     newest_attempt: Option<AttemptKey>,
-    batches: VecDeque<Batch>,
+    /// The attempts of a Workflow Producer. A Store that fences keeps only the newest one.
+    written: HashMap<AttemptKey, Written>,
 }
 
 /// What the test knows of one Stream.
@@ -96,6 +100,9 @@ struct Known {
     /// The offset up to which the log lost its Records, or empty.
     lost: Vec<u8>,
     writers: HashMap<WriterId, Writer>,
+    /// The request id and the answer of the newest batches of each Store of the run, the newest
+    /// first.
+    windows: [VecDeque<(String, AppendRecordsResponse)>; 2],
 }
 
 impl Known {
@@ -134,7 +141,7 @@ enum Expected {
     Unchanged(Answer),
     /// The answer, of a call that writes.
     Written(Answer),
-    /// A batch that the Store writes, at offsets that only the Store knows.
+    /// A batch with Records that the Store writes, at offsets that only the Store knows.
     NewBatch,
 }
 
@@ -190,18 +197,46 @@ impl<C: ConnectionLike> Run<C> {
     }
 
     async fn run(mut self) {
+        let seed = self.seed;
         for step in 0..STEPS {
-            let call = self.next_call();
             let via = self.rng.below(2);
             let (fence, window) = (self.stores[via].fence, self.stores[via].window);
-            let context = format!(
-                "seed {}, step {step}, a Store with fence {fence:?} and window {window}, {call:?}",
-                self.seed
-            );
+            let context = |call: &Call| {
+                let store = format!("a Store with fence {fence:?} and window {window}");
+                format!("seed {seed}, step {step}, {store}, {call:?}")
+            };
+            // The Store sends the appends that wait together in one request, so the rules also hold
+            // between the calls of one script.
+            if self.rng.chance(20) {
+                let stream_id = self.rng.pick(&STREAMS).to_string();
+                let count = 2 + self.rng.below(4);
+                let calls: Vec<_> = (0..count)
+                    .map(|_| self.next_append(stream_id.clone()))
+                    .collect();
+                let runtime = &self.stores[via].runtime;
+                let results = calls
+                    .iter()
+                    .map(|(request, request_id)| runtime.append_records(request, request_id));
+                let results = join_all(results.collect::<Vec<_>>()).await;
+                for ((request, request_id), result) in calls.into_iter().zip(results) {
+                    let call = Call::Append(request, request_id);
+                    let (answer, context) = (answer(result, Answer::Appended), context(&call));
+                    // The other calls of the request change the keys, so only the answer counts.
+                    match self.expected(&call, via) {
+                        Expected::Unchanged(wanted) | Expected::Written(wanted) => {
+                            assert_eq!(answer, wanted, "{context}");
+                        }
+                        Expected::NewBatch => self.accept(&call, via, answer, &context),
+                    }
+                }
+                continue;
+            }
+            let call = self.next_call();
+            let context = context(&call);
             let Some(stream_id) = self.apply_fault(&call).await else {
                 continue;
             };
-            let expected = self.expected(&call, fence);
+            let expected = self.expected(&call, via);
             let before = snapshot(&mut self.admin, &self.prefix, &stream_id).await;
             let answer = self.send(&call, &self.stores[via]).await;
             match expected {
@@ -211,7 +246,7 @@ impl<C: ConnectionLike> Run<C> {
                     assert_eq!(after, before, "a key changed. {context}");
                 }
                 Expected::Written(wanted) => assert_eq!(answer, wanted, "{context}"),
-                Expected::NewBatch => self.accept(&call, window, answer, &context),
+                Expected::NewBatch => self.accept(&call, via, answer, &context),
             }
         }
         for stream_id in STREAMS {
@@ -276,11 +311,18 @@ impl<C: ConnectionLike> Run<C> {
         });
         let records = records.collect();
         let recent = &self.sent[self.sent.len().saturating_sub(8)..];
-        let append = match recent.is_empty() || self.rng.chance(60) {
+        // Some batches come from an attempt that wrote before, as a Workflow Task appends many
+        // times.
+        let producer = match !recent.is_empty() && self.rng.chance(50) {
+            true => self.rng.pick(recent).0.producer.unwrap(),
+            false => producer(&mut self.rng),
+        };
+        let append = match recent.is_empty() || self.rng.chance(75) {
             true => (
                 AppendRecordsRequest {
+                    sequence: self.next_sequence(&stream_id, &producer),
                     stream_id,
-                    producer: Some(producer(&mut self.rng)),
+                    producer: Some(producer),
                     records,
                 },
                 match self.rng.chance(30) {
@@ -289,22 +331,40 @@ impl<C: ConnectionLike> Run<C> {
                 },
             ),
             false => {
+                // The Store knows the batch by its request id alone, whatever attempt sends it.
                 let (mut again, request_id) = self.rng.pick(recent);
-                // The same Producer and request id from another attempt is no resend.
-                if self.rng.chance(15) {
-                    let (writer, _) = writer_of(again.producer.as_ref().unwrap());
-                    again.producer = Some(loop {
-                        let other = producer(&mut self.rng);
-                        if writer_of(&other).0 == writer {
-                            break other;
-                        }
-                    });
+                if self.rng.chance(15) && is_workflow(&producer) == (again.sequence > 0) {
+                    again.producer = Some(producer);
                 }
                 (AppendRecordsRequest { records, ..again }, request_id)
             }
         };
         self.sent.push(append.clone());
         append
+    }
+
+    /// Returns the next position of the attempt, one that a replay sends again, or one after a
+    /// missing Record.
+    fn next_sequence(&mut self, stream_id: &str, producer: &Producer) -> i64 {
+        if !is_workflow(producer) {
+            return 0;
+        }
+        let of_attempt = |sent: &AppendRecordsRequest| {
+            sent.stream_id == stream_id && sent.producer.as_ref() == Some(producer)
+        };
+        let sent = self.sent.iter().rev().find(|(sent, _)| of_attempt(sent));
+        let sent = sent.map_or(0, |(sent, _)| last_position(sent));
+        let (writer, attempt) = writer_of(producer);
+        let writer = self.known[stream_id].writers.get(&writer);
+        let written = writer.and_then(|writer| writer.written.get(&attempt));
+        let last = written.map_or(0, |written| written.last);
+        match self.rng.below(100) {
+            // The calls that wait together don't have their answers yet.
+            0..35 => sent + 1,
+            35..65 => last + 1,
+            65..90 => self.rng.pick(&Vec::from_iter(1..=last + 1)),
+            _ => last + 2,
+        }
     }
 
     fn next_after(&mut self, stream_id: &str) -> Vec<u8> {
@@ -384,9 +444,9 @@ impl<C: ConnectionLike> Run<C> {
     }
 
     /// States the rules of a call on what the test knows, and records what the call changes.
-    fn expected(&mut self, call: &Call, fence: Fence) -> Expected {
+    fn expected(&mut self, call: &Call, via: usize) -> Expected {
         let refused = |reason| Expected::Unchanged(Answer::Refused(reason));
-        let fences = fence == Fence::On;
+        let fences = self.stores[via].fence == Fence::On;
         match call {
             Call::Create(request, request_id) => {
                 let known = self.known.get_mut(&request.stream_id).unwrap();
@@ -409,19 +469,29 @@ impl<C: ConnectionLike> Run<C> {
                 if known.created_by.is_none() {
                     return refused(StreamErrorReason::NotFound);
                 }
+                let repeated = |answer| Expected::Unchanged(Answer::Appended(answer));
+                let mut window = known.windows[via].iter();
+                if let Some((_, answer)) = window.find(|(id, _)| !id.is_empty() && id == request_id)
+                {
+                    return repeated(answer.clone());
+                }
                 let (writer, attempt) = writer_of(request.producer.as_ref().unwrap());
                 let writer = known.writers.get(&writer);
-                let resent = writer.into_iter().flat_map(|w| &w.batches).find(|batch| {
-                    !request_id.is_empty()
-                        && batch.request_id == *request_id
-                        && batch.attempt == attempt
-                });
-                if let Some(batch) = resent {
-                    return Expected::Unchanged(Answer::Appended(batch.answer.clone()));
-                }
                 let newest_attempt = writer.and_then(|w| w.newest_attempt);
                 if fences && newest_attempt.is_some_and(|newest| attempt < newest) {
                     return refused(StreamErrorReason::Fenced);
+                }
+                let (first, last) = (request.sequence, last_position(request));
+                if let Some(written) = writer.and_then(|w| w.written.get(&attempt)) {
+                    if first < written.first || first > written.last + 1 {
+                        return refused(StreamErrorReason::OutOfSequence);
+                    }
+                    if last == written.last {
+                        return repeated(written.answer.clone());
+                    }
+                    if last < written.last {
+                        return repeated(AppendRecordsResponse::default());
+                    }
                 }
                 Expected::NewBatch
             }
@@ -456,12 +526,6 @@ impl<C: ConnectionLike> Run<C> {
     }
 
     async fn send(&self, call: &Call, via: &Via) -> Answer {
-        fn answer<T, R: Into<StreamErrorReason>>(
-            result: Result<T, temporalio_streams_redis::StreamError<R>>,
-            ok: fn(T) -> Answer,
-        ) -> Answer {
-            result.map_or_else(|error| Answer::Refused(error.reason.into()), ok)
-        }
         let runtime = &via.runtime;
         match call {
             Call::Create(request, request_id) => answer(
@@ -488,37 +552,50 @@ impl<C: ConnectionLike> Run<C> {
         }
     }
 
-    /// Checks the answer of a batch that a Store with `window` had to write, and records the
-    /// batch.
-    fn accept(&mut self, call: &Call, window: usize, answer: Answer, context: &str) {
+    /// Checks the answer of a batch that a Store had to write, and records what it wrote.
+    fn accept(&mut self, call: &Call, via: usize, answer: Answer, context: &str) {
         let (Call::Append(request, request_id), Answer::Appended(appended)) = (call, &answer)
         else {
             panic!("the Store didn't write the batch: {answer:?}. {context}");
         };
         let known = self.known.get_mut(&request.stream_id).unwrap();
         let producer = request.producer.as_ref().unwrap();
-        let first = &appended.first_offset;
-        assert!(first.len() == 16 && *first > known.newest(), "{context}");
+        let (writer, attempt) = writer_of(producer);
+        let writer = known.writers.entry(writer).or_default();
+        let written = writer.written.get(&attempt);
+        let repeated = written.map_or(0, |w| w.last + 1 - request.sequence);
+        let new = &request.records[usize::try_from(repeated).unwrap()..];
+        let last = &appended.last_offset;
+        assert_eq!(last.len(), 16, "{context}");
         // The ids of a batch have one `<ms>` and go up by one in `<seq>`.
-        let first_seq = u64::from_be_bytes(first[8..].try_into().unwrap());
-        for (seq, record) in (first_seq..).zip(&request.records) {
+        let last_seq = u64::from_be_bytes(last[8..].try_into().unwrap());
+        let first_seq = last_seq + 1 - u64::try_from(new.len()).unwrap();
+        let first = [&last[..8], &first_seq.to_be_bytes()[..]].concat();
+        let newest = known.records.last();
+        assert!(newest.is_none_or(|r| first > r.offset), "{context}");
+        for (seq, record) in (first_seq..).zip(new) {
             known.records.push(StreamRecord {
                 producer: Some(producer.clone()),
                 body: record.body.clone(),
-                offset: [&first[..8], &seq.to_be_bytes()[..]].concat(),
+                offset: [&last[..8], &seq.to_be_bytes()[..]].concat(),
             });
         }
-        assert_eq!(appended.last_offset, known.newest(), "{context}");
-        let (writer, attempt) = writer_of(producer);
-        let writer = known.writers.entry(writer).or_default();
         writer.newest_attempt = writer.newest_attempt.max(Some(attempt));
-        writer.batches.push_front(Batch {
-            attempt,
-            request_id: request_id.clone(),
-            answer: appended.clone(),
-        });
-        // The Store that appends cuts the list at its own window.
-        writer.batches.truncate(window);
+        if is_workflow(producer) {
+            let first = written.map_or(request.sequence, |w| w.first);
+            if self.stores[via].fence == Fence::On {
+                writer.written.clear();
+            }
+            let written = Written {
+                first,
+                last: last_position(request),
+                answer: appended.clone(),
+            };
+            writer.written.insert(attempt, written);
+        }
+        let window = &mut known.windows[via];
+        window.push_front((request_id.clone(), appended.clone()));
+        window.truncate(self.stores[via].window);
     }
 
     /// Reads a Stream to its end, in pages of random sizes, and compares the Records with the
@@ -548,6 +625,13 @@ impl<C: ConnectionLike> Run<C> {
         let kept: Vec<_> = kept.cloned().collect();
         assert_eq!(records, kept, "seed {}, {stream_id}", self.seed);
     }
+}
+
+fn answer<T, R: Into<StreamErrorReason>>(
+    result: Result<T, temporalio_streams_redis::StreamError<R>>,
+    ok: fn(T) -> Answer,
+) -> Answer {
+    result.map_or_else(|error| Answer::Refused(error.reason.into()), ok)
 }
 
 /// The runtime counts a Record as the page encodes it, and it always keeps the first one.
@@ -602,6 +686,15 @@ fn writer_of(producer: &Producer) -> (WriterId, AttemptKey) {
     ((kind, ids), attempt_key(producer.kind.as_ref()))
 }
 
+/// Returns the position of the last Record of an append in its Workflow Task attempt.
+fn last_position(request: &AppendRecordsRequest) -> i64 {
+    request.sequence + request.records.len() as i64 - 1
+}
+
+fn is_workflow(producer: &Producer) -> bool {
+    matches!(producer.kind, Some(Kind::Workflow(_)))
+}
+
 /// Returns a Producer of one of the five kinds, with one of two run ids and a random attempt.
 /// A Local Activity with the seq 1 and a Workflow Activity with the scheduled event id 1 have
 /// equal ids, so only the kind tells their Producers apart. The numbers of an attempt have bytes
@@ -624,15 +717,15 @@ fn producer(rng: &mut Rng) -> Producer {
         attempt.attempt_scheduled_time.as_mut().unwrap().seconds = number(rng) as i64;
         Some(attempt)
     };
-    let kind = match rng.below(5) {
-        0 => Kind::Workflow(WorkflowProducer {
+    let kind = match rng.below(8) {
+        0..4 => Kind::Workflow(WorkflowProducer {
             namespace,
             workflow_id,
             run_id,
             workflow_task_id: rng.below(2) as i64,
             attempt: Some(task(rng)),
         }),
-        1 => Kind::LocalActivity(LocalActivityProducer {
+        4 => Kind::LocalActivity(LocalActivityProducer {
             namespace,
             workflow_id,
             run_id,
@@ -643,7 +736,7 @@ fn producer(rng: &mut Rng) -> Producer {
                 attempt: rng.pick(&[1, 256]),
             }),
         }),
-        2 => Kind::WorkflowActivity(WorkflowActivityProducer {
+        5 => Kind::WorkflowActivity(WorkflowActivityProducer {
             namespace,
             workflow_id,
             run_id,
@@ -651,7 +744,7 @@ fn producer(rng: &mut Rng) -> Producer {
             scheduled_event_id: rng.below(2) as i64,
             attempt: activity(rng),
         }),
-        3 => Kind::StandaloneActivity(StandaloneActivityProducer {
+        6 => Kind::StandaloneActivity(StandaloneActivityProducer {
             namespace,
             activity_id,
             run_id,

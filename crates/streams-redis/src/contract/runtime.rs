@@ -36,6 +36,16 @@ impl StreamRuntime {
         Self { store, limits }
     }
 
+    /// Returns the limits of a batch and a Record.
+    pub fn limits(&self) -> &StoreLimits {
+        &self.limits
+    }
+
+    /// Returns true if `other` calls the same Store object.
+    pub fn same_store(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.store, &other.store)
+    }
+
     /// Create a Stream under the Store's [conflict and retry rules](StreamStore::create_stream).
     pub async fn create_stream(
         &self,
@@ -58,32 +68,51 @@ impl StreamRuntime {
         Ok(created)
     }
 
-    /// Appends one batch of at least one Record from one Producer. Every try of one append passes
-    /// the same `request_id`, so the Store writes the batch once while it remembers the id. If this
-    /// fails with [`AnyReason::StoreCorrupt`], the batch may still be in the Stream, because the
-    /// runtime can only check the response after the write.
-    pub async fn append_records(
-        &self,
-        request: &AppendRecordsRequest,
-        request_id: &str,
-    ) -> Result<AppendRecordsResponse, AppendError> {
-        self.limits.validate_append(request)?;
-        let appended = self.store.append_records(request, request_id).await?;
-        for offset in [&appended.first_offset, &appended.last_offset] {
-            if offset.is_empty() {
-                return Err(StreamError::store_corrupt(
-                    "The Store answered an append with no offset",
-                ));
+    /// Appends one batch of at least one Record from one Producer. If this fails with
+    /// [`AnyReason::StoreCorrupt`], the batch may still be in the Stream, because the runtime can
+    /// only check the response after the write.
+    ///
+    /// Give each batch a unique `request_id`, also across Producers and attempts, because a Store
+    /// compares only the id. A Store remembers the id only while it can send the request again
+    /// itself. If a caller appends a batch of a client or an Activity again, the Store can write it
+    /// twice. The Records of a Workflow Producer have positions from the `sequence`, so Core can
+    /// append them again.
+    ///
+    /// A Store retries an append through an outage. If the Store returns `StoreUnavailable` for an
+    /// append instead, the runtime returns `StoreCorrupt`.
+    ///
+    /// This method calls the Store before it returns, not at the first poll, because the Store
+    /// writes concurrent appends to one Stream in the order of its calls.
+    pub fn append_records<'a>(
+        &'a self,
+        request: &'a AppendRecordsRequest,
+        request_id: &'a str,
+    ) -> impl Future<Output = Result<AppendRecordsResponse, AppendError>> + Send + 'a {
+        let appended = self
+            .limits
+            .validate_append(request)
+            .map(|()| self.store.append_records(request, request_id));
+        async move {
+            let appended = appended?.await.map_err(|error| {
+                if error.reason != AnyReason::StoreUnavailable.into() {
+                    return error;
+                }
+                StreamError::store_corrupt(format!(
+                    "The Store returned StoreUnavailable for an append instead of retrying it: {}",
+                    error.message
+                ))
+            })?;
+            // The offset is optional. A flush returns the last one the Store set, so only check
+            // it when the Store set one.
+            if !appended.last_offset.is_empty() {
+                validate_offset(
+                    &appended.last_offset,
+                    "An offset from the Store",
+                    AnyReason::StoreCorrupt,
+                )?;
             }
-            validate_offset(offset, "An offset from the Store", AnyReason::StoreCorrupt)?;
+            Ok(appended)
         }
-        if appended.first_offset > appended.last_offset {
-            return Err(StreamError::store_corrupt(
-                "The Store answered an append with a first offset that is higher than its last \
-                 offset",
-            ));
-        }
-        Ok(appended)
     }
 
     /// Reads one page of Records after `after_offset`. A `max_records` or `max_bytes` of 0 leaves
@@ -304,6 +333,7 @@ mod tests {
             stream_id: "s".to_string(),
             producer: Some(workflow(0, Some(task(3, 1, 0)))),
             records: vec![record(); 2],
+            sequence: 1,
         }
     }
 
@@ -344,6 +374,17 @@ mod tests {
             None => assert_eq!(result, Ok(answer)),
             Some(message) => assert_eq!(result, Err(StreamError::store_corrupt(message))),
         }
+    }
+
+    // A Store writes concurrent appends to one Stream in the order of its calls, so the runtime
+    // calls it when the caller does, and not at the first poll.
+    #[test]
+    fn an_append_calls_the_store_before_its_first_poll() {
+        let (store, runtime) = runtime();
+        let request = valid_append();
+        let unpolled = runtime.append_records(&request, "r");
+        assert_eq!(*store.received.lock(), [Received::Append]);
+        drop(unpolled);
     }
 
     #[tokio::test]
@@ -403,6 +444,17 @@ mod tests {
             (
                 append(|r| r.producer = Some(workflow(0, None))).await,
                 invalid("The Producer has no Workflow Task attempt"),
+            ),
+            (
+                append(|r| r.sequence = 0).await,
+                invalid(
+                    "The append of a Workflow Producer has the sequence 0, and it must be 1 or \
+                     more",
+                ),
+            ),
+            (
+                append(|r| r.producer = Some(client())).await,
+                invalid("The append has the sequence 1, and only a Workflow Producer sets one"),
             ),
             (
                 append(|r| r.records.clear()).await,
@@ -598,6 +650,27 @@ mod tests {
         }
     }
 
+    // A Store retries an append through an outage, so an outage that it returns for an append
+    // breaks its contract. The runtime passes each other refusal through.
+    #[tokio::test]
+    async fn an_outage_that_the_store_returns_for_an_append_is_corrupt() {
+        let (store, runtime) = runtime();
+        for reason in enum_iterator::all::<AppendReason>() {
+            let refusal = StreamError::new(reason, "Refused");
+            store.answers.lock().refusal = Some(refusal.clone());
+            let expected = if reason == AnyReason::StoreUnavailable.into() {
+                StreamError::store_corrupt(
+                    "The Store returned StoreUnavailable for an append instead of retrying it: \
+                     Refused",
+                )
+            } else {
+                refusal
+            };
+            let result = runtime.append_records(&valid_append(), "r").await;
+            assert_eq!(result, Err(expected), "{reason:?}");
+        }
+    }
+
     #[tokio::test]
     async fn an_answer_that_breaks_the_contract_is_corrupt() {
         let (store, runtime) = runtime();
@@ -662,21 +735,15 @@ mod tests {
         let larger = StoreLimits::default().with_max_record_bytes(size).unwrap();
         let larger = StreamRuntime::new(store.clone(), larger);
         assert_eq!(larger.read_records(&valid_read()).await, Ok(large));
-        let no_offset = "The Store answered an append with no offset";
-        let reversed =
-            "The Store answered an append with a first offset that is higher than its last offset";
         let appends = [
-            ("a", "b", None),
-            (longest.as_str(), longest.as_str(), None),
-            ("", "b", Some(no_offset)),
-            ("a", "", Some(no_offset)),
-            (long.as_str(), "b", Some(long_offset)),
-            ("a", long.as_str(), Some(long_offset)),
-            ("b", "a", Some(reversed)),
+            ("b", None),
+            (longest.as_str(), None),
+            // The Store may set no offset, and the runtime passes it through.
+            ("", None),
+            (long.as_str(), Some(long_offset)),
         ];
-        for (first_offset, last_offset, corrupt) in appends {
+        for (last_offset, corrupt) in appends {
             let answer = AppendRecordsResponse {
-                first_offset: first_offset.as_bytes().to_vec(),
                 last_offset: last_offset.as_bytes().to_vec(),
             };
             store.answers.lock().appended = answer.clone();

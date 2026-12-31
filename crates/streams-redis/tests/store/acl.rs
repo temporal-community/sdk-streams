@@ -3,14 +3,18 @@
 
 use crate::{
     cluster::Migration,
+    order::{by, records},
     reads::{page, until_blocked, waiting},
-    support::{Cluster, NoRequestId, Redis, append, create, describe, keys, read, reason, runtime},
+    support::{
+        Cluster, NoRequestId, Proxy, Redis, append, client, create, describe, keys, read, reason,
+        runtime, store_keys,
+    },
 };
 use redis::aio::ConnectionLike;
 use std::{collections::BTreeSet, num::NonZeroUsize, sync::Arc};
 use temporalio_streams_redis::{
     RedisServers, RedisStoreOptions, StreamRuntime, WaitForReplicas,
-    proto::{ReadRecordsResponse, StreamErrorReason},
+    proto::{AppendRecordsRequest, ReadRecordsResponse, StreamErrorReason},
 };
 
 const DOCS: &str = include_str!("../../docs/redis.md");
@@ -106,7 +110,7 @@ async fn run_roles(producer: &StreamRuntime, reader: &Arc<StreamRuntime>, blocks
     let first = producer.append_no_id(&append("s", &[b"a"])).await.unwrap();
     assert_eq!(
         read_ahead.await.unwrap(),
-        Ok(page(&first.first_offset, b"a"))
+        Ok(page(&first.last_offset, b"a"))
     );
     let described = reader.describe_stream(&describe("s")).await.unwrap();
     assert_eq!(described.last_offset, first.last_offset);
@@ -147,6 +151,13 @@ async fn a_user_with_the_documented_access_runs_its_role() {
         .await
         .unwrap();
     assert!(!exists);
+
+    // The write of a user without `+wait` stands, so the caller must learn which command failed.
+    user(&mut admin, "no-wait", "~", &[&writes]).await;
+    let no_wait = store("no-wait", Some(WaitForReplicas::new(NonZeroUsize::MIN)));
+    let error = no_wait.create_no_id(&create("w")).await.unwrap_err();
+    assert_eq!(StreamErrorReason::from(error.reason), unavailable);
+    assert!(error.message.contains("'wait'"), "{}", error.message);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -181,8 +192,17 @@ async fn a_user_with_the_documented_access_runs_its_role_on_a_cluster() {
         .unwrap();
     let [moved_meta, moved_log, moved_producers] = keys(PREFIX, "moves");
     let migration = Migration::start(&cluster, &moved_meta).await;
+    let mut admin = migration.source.admin().await;
+    let tries = store_keys(&mut admin, PREFIX, "moves", "tries").await;
+    let window = store_keys(&mut admin, PREFIX, "moves", "window").await;
     migration
-        .move_keys(&[&moved_meta, &moved_log, &moved_producers])
+        .move_keys(&[
+            &moved_meta,
+            &moved_log,
+            &moved_producers,
+            &tries[0],
+            &window[0],
+        ])
         .await;
     let second = producer
         .append_no_id(&append("moves", &[b"b"]))
@@ -191,8 +211,88 @@ async fn a_user_with_the_documented_access_runs_its_role_on_a_cluster() {
     let after = reader
         .read_records(&read("moves", &first.last_offset))
         .await;
-    assert_eq!(after, Ok(page(&second.first_offset, b"b")));
+    assert_eq!(after, Ok(page(&second.last_offset, b"b")));
     let described = reader.describe_stream(&describe("moves")).await.unwrap();
     assert_eq!(described.last_offset, second.last_offset);
     migration.finish().await;
+}
+
+// The sender of the Stream runs at the first await, so the calls before it go in one request.
+#[tokio::test]
+#[ignore = "needs Redis"]
+async fn a_call_dropped_while_its_user_lacks_a_command_on_one_key_is_not_written() {
+    let redis = Redis::start(&[]);
+    let proxy = Proxy::start(redis.port).await;
+    let mut admin = redis.admin().await;
+    // This Store loads the script, so each try below is one script call.
+    let loads = store(RedisServers::Standalone(redis.url().parse().unwrap()), None);
+    // The commands that an append runs on the meta key, the log, the Producers, the newest try of
+    // the Store and its window. It runs `TIME` too.
+    let runs: [&[&str]; 5] = [
+        &["+hmget", "+hset", "+pexpireat"],
+        &["+xrange", "+xadd", "+pexpireat"],
+        &["+hget", "+hset", "+pexpireat"],
+        &["+hget", "+hset", "+pexpireat"],
+        &["+get", "+set", "+pexpireat"],
+    ];
+    let on_keys: Vec<_> = documented(PRODUCER, None)
+        .into_iter()
+        .filter(|c| !["+evalsha", "+script|load", "+time"].contains(&c.as_str()))
+        .collect();
+    let run: BTreeSet<_> = runs
+        .iter()
+        .flat_map(|commands| commands.iter().copied())
+        .collect();
+    assert_eq!(run, on_keys.iter().map(String::as_str).collect());
+    let lacks = runs.iter().enumerate();
+    let lacks = lacks.flat_map(|(at, commands)| commands.iter().map(move |c| (Some(at), *c)));
+    for (n, (at, lacked)) in [(None, "+time")].into_iter().chain(lacks).enumerate() {
+        let stream_id = format!("s{n}");
+        loads.create_no_id(&create(&stream_id)).await.unwrap();
+        // A Record makes the script read the log with `XRANGE`.
+        let warm = append(&stream_id, &[b"warm"]);
+        loads.append_no_id(&warm).await.unwrap();
+        let [meta, log, producers] = keys(PREFIX, &stream_id);
+        let [tries, window] =
+            ["tries", "window"].map(|kind| format!("{PREFIX}:{{{stream_id}}}:{kind}:*"));
+        let name = format!("u{n}");
+        let mut acl = redis::cmd("ACL");
+        acl.arg("SETUSER")
+            .arg(&name)
+            .arg("reset")
+            .arg("on")
+            .arg(">pw");
+        acl.arg("~*").arg("+evalsha");
+        if lacked != "+time" {
+            acl.arg("+time");
+        }
+        for (place, key) in [meta, log, producers, tries, window].iter().enumerate() {
+            let allowed = on_keys.iter().filter(|c| at != Some(place) || *c != lacked);
+            let allowed: Vec<_> = allowed.map(String::as_str).collect();
+            acl.arg(format!("(~{key} {})", allowed.join(" ")));
+        }
+        let _: () = acl.query_async(&mut admin).await.unwrap();
+        let url = format!("redis://{name}:pw@127.0.0.1:{}", proxy.port);
+        let store = store(RedisServers::Standalone(url.parse().unwrap()), None);
+        let tries = proxy.scripts();
+        let calls = [b"a", b"b"].map(|data| AppendRecordsRequest {
+            stream_id: stream_id.clone(),
+            ..by(client("c"), data)
+        });
+        let dropped = store.append_records(&calls[0], "");
+        let later = store.append_records(&calls[1], "");
+        proxy.until_scripts(tries + 2).await;
+        drop(dropped);
+        let mut grant = redis::cmd("ACL");
+        grant
+            .arg("SETUSER")
+            .arg(&name)
+            .arg("allcommands")
+            .arg("allkeys");
+        let _: () = grant.query_async(&mut admin).await.unwrap();
+        later.await.unwrap();
+        let data = records(&loads, &stream_id).await;
+        let data: Vec<_> = data.iter().map(|(data, _)| data.as_slice()).collect();
+        assert_eq!(data, [&b"warm"[..], b"b"], "{lacked} on key {at:?}");
+    }
 }

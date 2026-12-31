@@ -6,7 +6,7 @@ The scripts in `lua/` define the stored format. An entry id below means Redis `<
 
 - Use Redis 7.0 or later. Reads need `EVALSHA_RO` and script flags.
 - Set `maxmemory-policy noeviction`. The Store does not read this setting.
-  Eviction can remove Record, resend or fencing state.
+  Eviction can remove Record, resend or fencing state, or the try numbers of the Stores.
 - Set retention to fit available memory. It defaults to seven days after create or the last new batch.
   With `noeviction`, memory exhaustion rejects writes across all Streams.
 - Configure persistence. Without AOF or RDB, restart removes all Streams.
@@ -20,14 +20,17 @@ The scripts in `lua/` define the stored format. An entry id below means Redis `<
 
 ## Keys
 
-Each Stream uses three keys in one Redis Cluster slot.
-`<prefix>` is `key_prefix`. `<id>` is the Stream id with `%` escaped as `%25` and `}` as `%7D`.
+Each Stream uses three keys, and two more for each Store that appends to it, all in one Redis
+Cluster slot. `<prefix>` is `key_prefix`. `<id>` is the Stream id with `%` escaped as `%25` and `}`
+as `%7D`. `<store>` is a random id that each Store takes when it starts.
 
 | Key | Type | Content |
 |---|---|---|
 | `<prefix>:{<id>}:meta` | hash | Stream state |
 | `<prefix>:{<id>}:log` | stream | One entry per Record |
 | `<prefix>:{<id>}:producers` | hash | One field per Producer |
+| `<prefix>:{<id>}:tries:<store>` | hash | The number of the newest try of a Store, in field `n` |
+| `<prefix>:{<id>}:window:<store>` | string | The newest batches that a Store wrote |
 
 Keys contain no Temporal namespace. Use a separate prefix or Redis deployment for each namespace.
 
@@ -52,13 +55,73 @@ Values in `:meta` are text except `rid`.
 The Stream retains its original `ret`, even when another Store uses different settings.
 A higher `v` returns `FORMAT_TOO_NEW`.
 
-A request key is the first 16 bytes of SHA-256. Create hashes the request id.
-Append hashes the attempt key followed by the request id. An empty request id gets a random key.
+A request key is the first 16 bytes of SHA-256 of the request id. An empty request id gets a random
+key.
+
+## Appends
+
+The Store takes an append at the call, before the caller awaits it, and puts it in the queue of its
+Stream. One task per Stream sends the appends that wait in one call of the append script. It sends
+the next request after Redis answered the one before, or once no caller of that one is left. Then
+the try numbers below keep a late try of it from writing after the next request. So the Records of a
+Stream keep the order of the calls, also across Producers. A request is one script call, not a
+pipeline with a call for each append. In a pipeline, a `TRYAGAIN`, `NOSCRIPT` or out-of-memory error
+of one call doesn't stop the later calls, so they would be written first.
+
+A request has at least one append, and at most `resend_window` appends, 64 appends and 4 MiB of
+Records, unless its first append alone has more. So when the Store sends a whole request again,
+each append of it is still in the [window of the Store](#the-window-of-a-store). The script copies
+the window for each append, so its time grows with the appends times the window. The cap of 64 keeps
+a script short.
+
+The script writes the batches of a request in order and answers each append. A refused append,
+such as a `FENCED` one, fails no other append of its request, with one exception. The refused append
+can have Records after the last written one of its Workflow Task attempt. A later append of that
+attempt that starts after them leaves a gap, so the script refuses it too. A Redis error ends the
+script, and the batches before it stay written. If that error is no outage, the Store sends each
+append of the request alone, and the written ones get their answers from the window.
+
+An outage is a failure that a create or a read reports as `STORE_UNAVAILABLE`, such as a lost
+connection, a missing permission or a `TRYAGAIN`. Through it the Store keeps the appends and sends
+them again with the same request keys. The pause between two tries starts at 100 ms and doubles
+up to 1 s. The caller's future stays pending until Redis answers.
+
+Each try sends only the appends whose callers are still there, and a request with no caller left
+ends immediately, also during an outage. So the Store writes a dropped append only when a try that
+held it ran. A try counts as sent once the Store hands it to the Redis client, also while that
+client connects again. In a cluster, that's the client's own retry time, up to `response_timeout`.
+
+Each try of a Store has a number that only grows. The script keeps the newest number of each Store
+in a key of the Stream, and reads it first. A try whose number is lower writes nothing, so a try
+that lands after a later one can't write its appends after later appends. The refusal has the newest
+number, and the Store tries again immediately with a higher one, so no caller sees it. A Store from
+a restored snapshot, with the id of a Store that went on, loses one try. After a second refusal in a
+row the Store pauses as through an outage, so two running Stores with one id don't spin. A key that
+holds anything but a number below 2^53 fails the appends to its Stream with `STORE_CORRUPT`, and
+only those. A number of 2^52 or more above the try fails them too. The Store takes only a number
+below 2^52, so it keeps 2^52 tries below the limit of a Lua number. A Store from a restored snapshot
+gets `STORE_CORRUPT` on each Stream whose key a Store with its id moved past 2^52. The cluster
+client sends the same try again after a lost connection, and that copy keeps its number and finds
+its batches as resends.
+
+The script then writes the number, before any other write. So `OOM`, `READONLY`, `MISCONF` and
+`NOREPLICAS` refuse a try with nothing written. Every try writes, so under `OOM` even a try of only
+resends is refused, and its callers wait as through any outage. The key expires an hour after the
+last try of its Store. TCP stops sending a held try long before that, and Linux gives up after about
+15 minutes by default. A try that lands more than an hour after a later try of its Store could break
+the order.
+
+The number belongs to the Store, not to the task of a Stream. So it also orders the tries of a task
+that stopped with its runtime. Such a task fails the appends that wait in its queue, also those of
+callers on other runtimes. The Store returns `STORE_UNAVAILABLE` for them, and a `StreamRuntime`
+reports that as `STORE_CORRUPT`, because a Store must not give up an append. Two Stores keep no
+order between them: a late try of a dropped Store can still write after the appends of a new one.
 
 ## Log and offsets
 
-One Lua script appends each batch without interleaving other commands. Records keep request order.
-Redis does not roll back script errors. The Store checks permissions and known invalid state before writing.
+The append script writes without interleaving other commands. Redis does not roll back script
+errors. Before it writes the Stream, the script checks the access of each command that runs after
+the first `XADD` of an append. It checks known invalid state before writing each batch.
 
 The script assigns entry ids. It uses the greater of Redis time and the newest entry's `<ms>`.
 When `<ms>` is unchanged, `<seq>` starts after the newest entry. Otherwise it starts at zero.
@@ -73,7 +136,29 @@ Each entry has two fields in this order.
 An offset is `<ms>` followed by `<seq>`, each an unsigned 64-bit big-endian integer.
 Unsigned byte order matches Record order. The Store never trims or changes entries.
 
-## Producers and resends
+## The window of a Store
+
+The window has the newest batches that one Store wrote to the Stream, the newest first. It has
+`resend_window` batches at most, 16 by default. Each uses 32 bytes.
+
+| Field | Bytes |
+|---|---|
+| Request key | 16 |
+| Entry `<ms>` | 8 |
+| Last `<seq>` | 8 |
+
+When the Store or the Redis cluster client sends a request again after a lost response, the script
+finds its batches there. An append with a request key of the window gets the first answer, also
+after a later attempt wrote. It adds no Records and does not extend retention.
+
+Each Store has a separate window, so the script doesn't find a batch that another Store wrote. If
+another Store sends that batch again, the script still knows the Records of a Workflow by their
+positions. It writes an append of a client or an Activity a second time.
+
+The window expires `retention` after the last batch of its Store. A Store that sends one request
+again for longer than that can write an append of a client or an Activity twice.
+
+## Producers
 
 Workflow Task retries share a Producer. Tasks after a completed task use another Producer.
 A Local Activity keeps its Activity id and the seq of its first schedule across retries.
@@ -86,22 +171,42 @@ The Redis hash field contains that key unchanged.
    Text uses UTF-8. Numeric ids use eight big-endian bytes.
    Workflow task ids include zero. Zero Activity scheduled event ids are omitted.
 
-The value starts with the newest attempt key, 28 bytes, compared as unsigned bytes.
-Remembered batches follow, newest first. Each uses 40 bytes.
+The value starts with the newest attempt key, 28 bytes, compared as unsigned bytes. For a client or
+an Activity, that's the whole value.
+
+The value of a Workflow Producer has 60 bytes for each attempt that wrote, the newest attempt first.
+With `fence` it has only the newest attempt, because the Store refuses the earlier ones. So give
+each Store that appends to a Stream the same `fence` setting. After a Store that fences wrote, a
+Store that doesn't can write an append of an earlier attempt again.
 
 | Field | Bytes |
 |---|---|
-| Request key | 16 |
-| Entry `<ms>` | 8 |
-| First `<seq>` | 8 |
-| Last `<seq>` | 8 |
+| Attempt key | 28 |
+| First written position | 8 |
+| Last written position | 8 |
+| Entry `<ms>` of the Record at the last position | 8 |
+| Entry `<seq>` of that Record | 8 |
 
-An append checks expiry, then resend state, then fencing.
-A remembered resend returns the original offsets even after a later attempt writes.
-It adds no Records and does not extend retention.
+The Records that one Workflow Task attempt appends to a Stream have the positions 1, 2, 3 and so
+on. The `sequence` of an append is the position of its first Record.
 
-The writing Store keeps its configured `resend_window`, which defaults to 16 batches per Producer.
-A forgotten request can write again. This also applies when the Redis cluster client retries a lost response.
+Core sends Records again when it replays a Workflow, also long after the first try and from another
+Worker, and it can group them in other appends. So the script checks the positions of an append that
+isn't in the window. For example, the script wrote Records 1 to 3 of an attempt. Then it gets one of
+these appends.
+
+| The append has | The script |
+|---|---|
+| Records 4 to 5 | Writes both. |
+| Records 2 to 5 | Writes only 4 and 5. |
+| Records 2 to 3 | Writes nothing, and returns success with the offset of Record 3. |
+| Records 1 to 2 | Writes nothing, and returns success with no offset. |
+| Records 5 to 6 | Returns `OUT_OF_SEQUENCE`, because Record 4 is missing. |
+
+The first Record that the script writes for an attempt can have a position above 1, for example
+after a Workflow reset. An append that starts before that Record gets `OUT_OF_SEQUENCE`.
+
+An append checks expiry, then the window, then fencing, then the `sequence`.
 The stored attempt only increases, with fencing enabled or disabled.
 Producer fields remain until Stream expiry. Their count is not bounded.
 Each Workflow Task that writes adds producer state, even within the same run.
@@ -117,14 +222,16 @@ Actual costs depend on ids, payloads and Redis configuration.
 
 | Data | Approximate cost |
 |---|---|
-| Producer with one remembered batch | 230 bytes |
-| Producer with the default resend window | 900 bytes |
+| Workflow Producer with one attempt | 210 bytes |
+| Each further attempt of a Workflow Producer | 64 bytes |
+| Any other Producer | 175 bytes |
+| Window of a Store with 16 batches | 730 bytes |
 | 100-byte Record alone in a batch | 220 bytes |
 | 100-byte Record in a batch of 100 | 120 bytes |
 
-An append rewrites its Producer value and updates key expiry.
-With the default window, one 100-byte Record adds about 1,570 bytes to AOF and replication.
-A batch of 100 such Records adds about 21,300 bytes.
+An append rewrites the value of its Producer and the window of its Store, and updates key expiry.
+With the default window, one 100-byte Record adds about 1,820 bytes to AOF and replication.
+A batch of 100 such Records adds about 21,640 bytes.
 
 ## Reads and expiry
 
@@ -143,7 +250,8 @@ Redis supplies the remaining retention time so the client clock need not match i
 
 Create starts retention. Only an append that writes a new batch restarts it.
 Reads, resends and creates of an existing Stream keep the expiry.
-`:log` and `:producers` expire together. `:meta` remains for another 30 days.
+`:log` and `:producers` expire together. The window of a Store never expires after them.
+`:meta` remains for another 30 days.
 During that period all calls, including create, return `EXPIRED`.
 After metadata expires, reads return `NOT_FOUND` and create can reuse the id.
 Durations above 2^52 milliseconds use that value, about 142,000 years.
@@ -155,31 +263,35 @@ The next append records the lost offset in `lost` and writes after it.
 Reads at or above `lost` can continue.
 This detects a lost log. It does not detect arbitrary entry deletion.
 
-Loss of `:producers` or `:meta` is not detected. Stale attempts and duplicate batches can be accepted.
+Loss of `:producers`, `:meta` or the window of a Store is not detected.
+Stale attempts and duplicate batches can be accepted.
 Use `noeviction` and configure persistence and replication for the required loss tolerance.
 
 Malformed stored data returns `STORE_CORRUPT`. Retrying cannot repair the data.
 Bad credentials, missing permissions and unsupported Redis commands return `STORE_UNAVAILABLE`.
-Those calls can succeed after the operator corrects the setup.
+Those calls can succeed after the operator corrects the setup. An append waits for that, as
+through any outage.
 
 ## Access
 
 Redis checks script access and each command inside the script.
-Before create or a new batch, the Store checks write permissions for every affected key.
-A rejected preflight leaves Records, resend state and expiry unchanged.
+Before an append writes Records, the script checks the commands after the first `XADD` of each
+append, and a create checks its expiry commands first. A refused check leaves Records, resend state
+and expiry unchanged. Only the try key of the Store has its new number and expiry.
 
 `tests/store/acl.rs` checks these exact command lists.
 
 - A Producer creates and appends. Its user needs the keys `~<prefix>:*` and the commands
-  `+evalsha +script|load +time +hmget +hget +hset +pexpireat +xadd +xrange`. With the `wait`
-  option it also needs `+wait`.
+  `+evalsha +script|load +time +hmget +hget +hset +get +set +pexpireat +xadd +xrange`. With
+  the `wait` option it also needs `+wait`.
 - A Reader reads and describes. Its user needs the keys `%R~<prefix>:*` and the commands
   `+evalsha_ro +script|load +time +hmget +xrange`. A read that waits also needs `+xread`.
 - On a Redis Cluster, each user also needs `+cluster|slots +asking` on every node.
 
-A missing permission returns `STORE_UNAVAILABLE`.
+A missing permission returns `STORE_UNAVAILABLE`, and an append waits until the user has it.
 The optional `WAIT` runs after the script. A denied or failed `WAIT` can leave the batch committed.
-Retry with the original request id while it remains in the resend window.
+Retry a create with its original request id while the Store remembers it. The Store sends an
+append again itself.
 
 Any user with write access can impersonate a Producer. Fencing is not access control.
 Use separate credentials and key prefixes for applications that must not share Streams.
@@ -187,9 +299,13 @@ Use separate credentials and key prefixes for applications that must not share S
 ## Cluster migration
 
 Every script declares all its keys. During migration, a script with only some keys present returns `TRYAGAIN`.
-This includes a first append, and a read before the first Record exists.
-The Store reports `STORE_UNAVAILABLE` until migration permits the call. The rejected script writes nothing.
-A Stream whose keys all exist on one node remains available.
+This includes the first append of a Stream and a read before its first Record exists.
+It also includes the first append of a Store to a Stream, or its first one after an idle hour, since
+the key of its try number doesn't exist yet.
+A read returns `STORE_UNAVAILABLE` until migration permits it. An append waits, and the later
+appends to its Stream wait behind it. The rejected script writes nothing.
+Keep migrations short, since no new Store can append to a Stream of the slot until then.
+A Store whose keys all exist on one node can still append.
 
 Waiting reads locate their primary through `CLUSTER SLOTS`. During migration they poll every 100 ms.
 Reads use primaries. Replica reads, Sentinel and client TLS certificates are not supported.
@@ -204,9 +320,13 @@ A Store retains idle connections for reuse. Plan `maxclients` for its highest co
   Each cluster connection in that pool can connect to every primary.
 
 Extra reads poll once per second. Extra writes wait for a connection until `response_timeout`.
-A cancelled blocking call closes its connection so later calls cannot queue behind it.
-A stale idle connection is retried only for a waiting read. Writes return an error for the caller to retry.
-The Redis cluster client can retry writes itself, using the same request key.
+A cancelled waiting read or create with `WAIT` closes its connection so later calls cannot queue
+behind it.
+A try of an append doesn't end with its call, so it keeps its connection until Redis answers or
+the try fails.
+A stale idle connection is retried only for a waiting read. A create returns an error for the
+caller to retry, and the Store sends an append again itself.
+The Redis cluster client can retry writes itself, using the same request key and try number.
 
 ## Replication
 
@@ -215,8 +335,10 @@ A failover can lose that write. Reads beyond the recovered newest offset return 
 They can continue once new writes reach that offset.
 
 With `wait`, create and append pipeline their script and `WAIT` on a dedicated connection.
-Too few acknowledgements return `STORE_UNAVAILABLE` after the write.
-A remembered resend writes `v` again so `WAIT` covers the original batch on this connection.
+Too few acknowledgements return `STORE_UNAVAILABLE` after the write. For an append, the Store
+sends the request again until the replicas have it.
+A remembered create writes `v` again, and each try of an append writes its number. So `WAIT` covers
+the original batch on this connection.
 
 `WAIT` confirms replication, not disk persistence. It does not prevent every failover loss.
 A reader can observe a Record before its append finishes `WAIT`.

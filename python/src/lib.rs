@@ -10,14 +10,16 @@
 
 use prost::Message;
 use pyo3::{
-    exceptions::{PyRuntimeError, PyValueError},
+    exceptions::{PyRuntimeError, PyValueError, asyncio::CancelledError},
     prelude::*,
     types::{PyBytes, PyDict},
 };
 use std::{
-    future::Future,
+    future::{Future, poll_fn},
     num::NonZeroUsize,
-    sync::{Arc, OnceLock},
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    task::{Context, Poll, Waker, ready},
     time::Duration,
 };
 use temporalio_streams_redis::{
@@ -33,10 +35,10 @@ use tokio::runtime::{Builder, Runtime};
 
 static TOKIO: OnceLock<Runtime> = OnceLock::new();
 
-static STARTED_BY: OnceLock<Result<u32, String>> = OnceLock::new();
+static STARTED_BY: OnceLock<Result<(u32, &'static Runtime), String>> = OnceLock::new();
 
 // A forked child has no runtime threads, so using the inherited runtime would hang.
-fn start_tokio() -> PyResult<()> {
+fn start_tokio() -> PyResult<&'static Runtime> {
     let started_by = STARTED_BY.get_or_init(|| {
         // The calls wait for Redis and do little work, so two threads serve many of them.
         let runtime = Builder::new_multi_thread()
@@ -48,11 +50,11 @@ fn start_tokio() -> PyResult<()> {
         let runtime = TOKIO.get_or_init(|| runtime);
         pyo3_async_runtimes::tokio::init_with_runtime(runtime)
             .map_err(|()| "another runtime was set first".to_string())?;
-        Ok(std::process::id())
+        Ok((std::process::id(), runtime))
     });
     match started_by {
-        Ok(pid) if *pid == std::process::id() => Ok(()),
-        Ok(pid) => Err(PyRuntimeError::new_err(format!(
+        Ok((pid, runtime)) if *pid == std::process::id() => Ok(*runtime),
+        Ok((pid, _)) => Err(PyRuntimeError::new_err(format!(
             "The Redis Stream Store can't be used in a child of a fork. Its threads run in \
              process {pid}, and this is process {}",
             std::process::id()
@@ -223,8 +225,42 @@ impl RedisStore {
     }
 }
 
+/// A Store call that Python awaits. It's empty once the call ended or Python dropped it.
+type Slot<Call> = Mutex<Option<Pin<Box<Call>>>>;
+
+fn lock<Call>(slot: &Slot<Call>) -> MutexGuard<'_, Option<Pin<Box<Call>>>> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Polls the call of a slot, and empties the slot when the call ends. An empty slot gives `None`.
+fn poll_call<Call: Future>(
+    slot: &Slot<Call>,
+    context: &mut Context<'_>,
+) -> Poll<Option<Call::Output>> {
+    let mut slot = lock(slot);
+    let Some(call) = slot.as_mut() else {
+        return Poll::Ready(None);
+    };
+    let output = ready!(call.as_mut().poll(context));
+    *slot = None;
+    Poll::Ready(Some(output))
+}
+
+/// The done callback of the future of a Store call, which drops the call.
+#[pyclass(frozen)]
+struct DropCall {
+    drop_call: Box<dyn Fn() + Send + Sync>,
+}
+
+#[pymethods]
+impl DropCall {
+    fn __call__(&self, _future: &Bound<'_, PyAny>) {
+        (self.drop_call)();
+    }
+}
+
 impl RedisStore {
-    // Cancelling this future drops the Store call and releases its blocked connection.
+    // Cancelling this future drops the Store call, so a waiting read releases its connection.
     fn call<'py, Request, Response, R, Operation, Call>(
         &self,
         py: Python<'py>,
@@ -233,21 +269,42 @@ impl RedisStore {
     ) -> PyResult<Bound<'py, PyAny>>
     where
         Request: Message + Default,
-        Response: Message,
-        R: Into<StreamErrorReason>,
+        Response: Message + Send + 'static,
+        R: Into<StreamErrorReason> + Send + 'static,
         Operation: FnOnce(Arc<StreamRuntime>, Request) -> Call,
         Call: Future<Output = Result<Response, StreamError<R>>> + Send + 'static,
     {
-        start_tokio()?;
+        let runtime = start_tokio()?;
         let request = Request::decode(request).map_err(|error| {
             PyValueError::new_err(format!("The request is not its proto message: {error}"))
         })?;
-        let call = operation(self.runtime.clone(), request);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        let call = Box::pin(operation(self.runtime.clone(), request));
+        let slot = Arc::new(Mutex::new(Some(call)));
+        // The first poll runs at the call, in the runtime, so an append takes its place in the
+        // queue of its Stream in the order of the calls.
+        let first = {
+            let _inside = runtime.enter();
+            poll_call(&slot, &mut Context::from_waker(Waker::noop()))
+        };
+        let polled = slot.clone();
+        let future = pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let response = match first {
+                Poll::Ready(response) => response,
+                Poll::Pending => poll_fn(|context| poll_call(&polled, context)).await,
+            };
+            // Python dropped the call, so nobody reads this answer.
+            let Some(response) = response else {
+                return Err(CancelledError::new_err(()));
+            };
             // Encode outside the GIL so Python can continue while Rust copies the response.
-            let response = call.await.map_err(stream_error)?.encode_to_vec();
+            let response = response.map_err(stream_error)?.encode_to_vec();
             Ok(Python::attach(|py| PyBytes::new(py, &response).unbind()))
-        })
+        })?;
+        // `future_into_py` sends a cancel to the call through a task of its own, and these tasks
+        // run in any order. The done callbacks run on the event loop in the order of the cancels.
+        let drop_call = Box::new(move || drop(lock(&slot).take()));
+        future.call_method1("add_done_callback", (DropCall { drop_call },))?;
+        Ok(future)
     }
 }
 

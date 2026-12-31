@@ -4,7 +4,7 @@
 use crate::contract::{
     AnyError, AppendError, AppendReason, StreamError,
     ids::{validate_producer, validate_stream_id},
-    proto::{AppendRecordsRequest, Producer},
+    proto::{AppendRecordsRequest, Producer, producer::Kind},
 };
 use prost::{Message, length_delimiter_len};
 use crate::proto::temporal::api::common::v1::Payload;
@@ -79,12 +79,25 @@ impl StoreLimits {
         })
     }
 
-    /// Validate the Stream id, Producer, Records and batch limits without a Store call.
+    /// Validate the Stream id, Producer, `sequence`, Records and batch limits without a Store call.
     /// SDKs use this for client appends that bypass [`StreamRuntime`](crate::contract::StreamRuntime).
     /// The size calculation does not allocate an encoded copy of the batch.
     pub fn validate_append(&self, request: &AppendRecordsRequest) -> Result<(), AppendError> {
         validate_stream_id(&request.stream_id)?;
         let producer = validate_producer(request.producer.as_ref())?;
+        let sequence = request.sequence;
+        let of_workflow = matches!(producer.kind, Some(Kind::Workflow(_)));
+        if of_workflow && sequence < 1 {
+            return Err(StreamError::invalid_argument(format!(
+                "The append of a Workflow Producer has the sequence {sequence}, and it must be 1 \
+                 or more"
+            )));
+        }
+        if !of_workflow && sequence != 0 {
+            return Err(StreamError::invalid_argument(format!(
+                "The append has the sequence {sequence}, and only a Workflow Producer sets one"
+            )));
+        }
         let records = &request.records;
         if records.is_empty() {
             return Err(StreamError::invalid_argument("The batch has no Record"));
@@ -125,6 +138,24 @@ impl StoreLimits {
             )));
         }
         Ok(())
+    }
+
+    /// Returns how many of the first `appends` fit together in one batch. The appends have the same
+    /// Producer, and each one passes [`Self::validate_append`].
+    pub fn count_that_fit<'a>(
+        &self,
+        appends: impl Iterator<Item = &'a AppendRecordsRequest>,
+    ) -> usize {
+        let (mut records, mut bytes) = (0, 0);
+        let fit = appends.take_while(|append| {
+            let producer_len = append.producer.as_ref().map_or(0, producer_len);
+            let sizes = append.records.iter();
+            let sizes = sizes.map(|record| stored_len(producer_len, record.body.as_ref()));
+            records += append.records.len();
+            bytes += sizes.sum::<usize>();
+            records <= self.max_batch_records && bytes <= self.max_batch_bytes
+        });
+        fit.count()
     }
 }
 
@@ -231,6 +262,7 @@ mod tests {
                 stream_id: "s".to_string(),
                 producer: Some(producer.clone()),
                 records: records.to_vec(),
+                sequence: 0,
             })
         };
         let over_default = vec![record(0); DEFAULT_MAX_BATCH_RECORDS + 1];

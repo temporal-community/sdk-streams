@@ -171,9 +171,9 @@ impl FromStr for KeyPrefix {
 pub struct WaitForReplicas {
     /// The number of replicas that must have a write before its call succeeds.
     pub replicas: NonZeroUsize,
-    /// How long a write waits for them, at least 1 ms. Keep it well below the `response_timeout`
-    /// of the Store, or a write that waits this long fails as a call with no response. Redis
-    /// ends a wait at its next timer tick, which can be 100 ms after this time.
+    /// How long a write waits for them, at least 1 ms and more than 100 ms below the
+    /// `response_timeout` of the Store. Redis ends a wait at its next timer tick, which can be
+    /// 100 ms after this time.
     pub timeout: Duration,
 }
 
@@ -191,6 +191,9 @@ const DEFAULT_RESEND_WINDOW: NonZeroUsize = match NonZeroUsize::new(16) {
     Some(window) => window,
     None => panic!("the default is above zero"),
 };
+
+// Redis ends a `WAIT` at its next timer tick, so up to this much after its timeout.
+const WAIT_TICK: Duration = Duration::from_millis(100);
 
 const DEFAULT_BLOCKING_CONNECTIONS: NonZeroUsize = match NonZeroUsize::new(256) {
     Some(count) => count,
@@ -210,16 +213,18 @@ pub struct RedisStoreOptions {
     /// default and at least 1 ms. The Stream then expires. A Stream keeps the Retention of the
     /// Store that created it.
     pub retention: Duration,
-    /// Whether the Store fences. It doesn't by default.
+    /// Whether the Store fences. It doesn't by default. Give each Store that appends to a Stream
+    /// the same setting, or an append of an earlier Workflow Task attempt can be written twice.
     pub fence: Fence,
-    /// The number of batches of each Producer of a Stream whose request id the Store remembers,
-    /// 16 by default. An append of the same attempt with a remembered request id is a resend.
+    /// How many of its newest batches on each Stream this Store remembers by their request ids, 16
+    /// by default. An append with a remembered request id writes nothing. A request to Redis has at
+    /// most this many appends.
     pub resend_window: NonZeroUsize,
     /// How long a call waits for Redis to respond, 5 seconds by default and more than zero.
     pub response_timeout: Duration,
     /// Replicas required before a create or append succeeds. Defaults to `None`.
-    /// A timeout returns `STORE_UNAVAILABLE` after the write. Retry with the same request id
-    /// within the resend window to avoid another write.
+    /// After a timeout, a create returns `STORE_UNAVAILABLE`, and its caller can retry it with the
+    /// same request id. An append waits, and the Store sends it again itself.
     pub wait: Option<WaitForReplicas>,
     /// Maximum blocking connections, 256 by default. Reads have one pool per node.
     /// Writes that use `WAIT` have a separate pool. Extra reads poll once per second.
@@ -311,6 +316,13 @@ impl TryFrom<RedisStoreOptions> for Settings {
         }
         // `WAIT` with a timeout of zero waits with no end.
         let wait = options.wait.map(|wait| {
+            // A write would then time out before its answer, so the Store sends it again forever.
+            if wait.timeout.saturating_add(WAIT_TICK) >= options.response_timeout {
+                return Err(RedisStoreError::Invalid(
+                    "The timeout of wait must be more than 100 ms below response_timeout"
+                        .to_string(),
+                ));
+            }
             let timeout = millis("The timeout of wait", wait.timeout)?;
             Ok::<_, RedisStoreError>(Wait {
                 replicas: wait.replicas,
@@ -350,5 +362,20 @@ mod tests {
             debug.contains("a.example:6380") && debug.contains("b.example:6380"),
             "{debug}"
         );
+    }
+
+    #[test]
+    fn a_wait_for_replicas_ends_before_the_response_timeout() {
+        let server = RedisServers::Standalone("redis://127.0.0.1".parse().unwrap());
+        let mut options = RedisStoreOptions::new(server);
+        let mut wait = WaitForReplicas::new(NonZeroUsize::MIN);
+        let latest = options.response_timeout - WAIT_TICK;
+        for (timeout, valid) in [(latest - Duration::from_millis(1), true), (latest, false)] {
+            wait.timeout = timeout;
+            options.wait = Some(wait);
+            let settings = Settings::try_from(options.clone());
+            assert_eq!(settings.is_ok(), valid, "{timeout:?}");
+            assert!(valid || matches!(settings, Err(RedisStoreError::Invalid(_))));
+        }
     }
 }

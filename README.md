@@ -32,13 +32,25 @@ The runtime takes the limits of a batch, which are settings of the Stream config
 calls the Store. The Store has none. The crate exports the trait, the runtime, their errors and the
 protos, so you don't need another crate.
 
+The Store takes an append at the call, not at the first poll of its future, so call it inside a
+Tokio runtime. The task that sends the appends of a Stream runs on the runtime of the call that
+started it. If that runtime stops, the appends that wait for the task fail. The Store returns
+`STORE_UNAVAILABLE` for them, and the `StreamRuntime` reports that as `STORE_CORRUPT`.
+The Store writes the appends to one Stream in the order of the calls, and sends the appends that
+wait in one request. Through an outage it sends an append again with the same request key, so the
+future stays pending until Redis answers. Each try sends only the appends whose futures are still
+there, and a request with none left ends immediately. So a dropped append is written only when a try
+that held it ran. A try counts as sent once the Store hands it to the Redis client. Redis refuses a
+try that lands after a later try of the same Store. See
+[Appends](crates/streams-redis/docs/redis.md#appends).
+
 | Option | Default | Use |
 |---|---|---|
 | `servers` | | One server, or some nodes of a Redis Cluster, each from its URL |
 | `key_prefix` | `temporal-streams` | The prefix of every key |
 | `retention` | 7 days | How long a Stream stays after its create or its last written batch |
 | `fence` | `Fence::Off` | Whether a write of an earlier attempt of a Producer is refused |
-| `resend_window` | 16 | The batches of a Producer whose request id the Store remembers |
+| `resend_window` | 16 | How many of its batches on a Stream the Store remembers by request id |
 | `response_timeout` | 5 s | How long a call waits for Redis |
 | `wait` | none | The replicas that each write waits for, with `WAIT`, and for how long |
 | `max_blocking_connections` | 256 | The reads and the writes that can block at a time |
@@ -48,7 +60,11 @@ TLS and verifies the server against the root certificates of the system. A priva
 through the `SSL_CERT_FILE` variable, and the Store can't send a client certificate.
 
 Counts must be positive. `retention` and `wait.timeout` must be at least 1 ms.
-`response_timeout` must be positive. A Stream keeps its original retention.
+`response_timeout` must be positive, and more than 100 ms above `wait.timeout`. A Stream keeps
+its original retention.
+An append with a remembered request id writes nothing. An append of a Workflow writes only the
+Records that the Store didn't write before for its Workflow Task attempt. An append of a client or
+an Activity that another Store sends again is written again.
 See the [operator guide](crates/streams-redis/docs/redis.md) for access, persistence and storage.
 
 A Workflow that reads a Stream reads the same Records again each time it replays, also after a

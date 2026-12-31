@@ -1,9 +1,10 @@
 //! The runtime checks a request before the Store calls Redis.
 
 use crate::support::{self, free_port, record, standalone};
+use futures_util::FutureExt;
 use std::{fmt::Display, sync::Arc};
 use temporalio_streams_redis::{
-    RedisStore, StreamError, StreamRuntime,
+    RedisStore, StreamError, StreamRuntime, StreamStore,
     proto::{
         AppendRecordsRequest, CreateStreamRequest, DescribeStreamRequest, ReadRecordsRequest,
         StreamErrorReason,
@@ -12,7 +13,7 @@ use temporalio_streams_redis::{
 };
 
 /// Returns a runtime with no batch limits, as a lang bridge has it. Its Store uses a port with no
-/// server, so a call that passes the checks fails with `STORE_UNAVAILABLE`.
+/// server, so a read that passes the checks fails with `STORE_UNAVAILABLE`, and an append waits.
 fn no_server() -> StreamRuntime {
     let options = standalone(format!("redis://127.0.0.1:{}", free_port()));
     let store = RedisStore::new(options).unwrap();
@@ -149,7 +150,8 @@ async fn a_bad_request_fails_before_the_store_calls_redis() {
         assert_eq!(result, Err(error));
     }
 
-    // The largest valid values pass each check, so the call gets to Redis.
+    // The largest valid values pass each check, so the call gets to Redis. A check refuses an
+    // append at the call, so the append is still pending.
     let longest_wait = ReadRecordsRequest {
         wait: Some(prost_types::Duration {
             seconds: 315_576_000_000,
@@ -157,18 +159,35 @@ async fn a_bad_request_fails_before_the_store_calls_redis() {
         }),
         ..support::read(&"s".repeat(4096), &[0; 16])
     };
-    let mut longest_batch = support::append("s", &[]);
-    longest_batch.records = vec![record(b""); 1001];
     let read = runtime.read_records(&longest_wait).await.unwrap_err();
-    let appended = runtime.append_records(&longest_batch, "").await;
-    let appended = appended.unwrap_err();
-    for (reason, error) in [
-        (StreamErrorReason::from(read.reason), read.to_string()),
-        (
-            StreamErrorReason::from(appended.reason),
-            appended.to_string(),
-        ),
-    ] {
-        assert_eq!(reason, StreamErrorReason::StoreUnavailable, "{error}");
-    }
+    assert_eq!(
+        StreamErrorReason::from(read.reason),
+        StreamErrorReason::StoreUnavailable,
+        "{read}"
+    );
+    let mut longest_batch = support::append(&"s".repeat(4096), &[]);
+    longest_batch.records = vec![record(b""); 1001];
+    let appended = runtime.append_records(&longest_batch, "").now_or_never();
+    assert!(appended.is_none(), "{appended:?}");
+}
+
+// The runtime refuses an empty batch first, so only a direct call reaches the check of the Store.
+#[tokio::test]
+async fn a_direct_append_with_no_record_fails_at_its_call() {
+    let options = standalone(format!("redis://127.0.0.1:{}", free_port()));
+    let store = RedisStore::new(options).unwrap();
+    let request = support::append("s", &[]);
+    let appended = store.append_records(&request, "").now_or_never();
+    let error = appended.unwrap().unwrap_err();
+    let reason = StreamErrorReason::from(error.reason);
+    assert_eq!(reason, StreamErrorReason::InvalidArgument, "{error}");
+}
+
+#[test]
+fn an_append_outside_a_tokio_runtime_fails_at_its_call() {
+    let request = support::append("s", &[b"a"]);
+    let appended = no_server().append_records(&request, "").now_or_never();
+    let error = appended.unwrap().unwrap_err();
+    let reason = StreamErrorReason::from(error.reason);
+    assert_eq!(reason, StreamErrorReason::InvalidArgument, "{error}");
 }
