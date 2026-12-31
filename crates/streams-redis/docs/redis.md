@@ -154,9 +154,14 @@ A Workflow run that waits for a Record leaves a watch on the Stream, and a notif
 after the next append. This release has only the part of the append. Every process that appends has
 a copy of the append script, so a process without this part would wake no run.
 
-A notifier id has 32 lowercase hexadecimal characters. `watched` in `:meta` has the ids of the
-notifiers with a watch that no append followed yet, one after the other with no separator. Right
-before the first `XADD` of a request, the append script does this for each id in `watched`:
+The append script reads each notifier as 32 characters. So a Store that leaves a watch stores the
+first 16 bytes of the SHA-256 of the notifier's id, as for a request key, but in lowercase
+hexadecimal. Core's notifier ids are longer than 32 characters, so the raw id doesn't fit. Below, a
+notifier id means this stored form.
+
+`watched` in `:meta` has the ids of the notifiers with a watch that no append followed yet, one
+after the other with no separator. Right before the first `XADD` of a request, the append script
+does this for each id in `watched`:
 
 1. It adds the Stream to the outbox of the bucket. The member is the notifier id and then the Stream
    id. Every score is 0, so a notifier gets its members with `ZRANGEBYLEX`.
