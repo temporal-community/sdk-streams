@@ -155,8 +155,9 @@ Each Store has a separate window, so the script doesn't find a batch that anothe
 another Store sends that batch again, the script still knows the Records of a Workflow by their
 positions. It writes an append of a client or an Activity a second time.
 
-The window expires `retention` after the last batch of its Store. A Store that sends one request
-again for longer than that can write an append of a client or an Activity twice.
+The window expires an hour after the last batch of its Store, or `retention` after it if that is
+longer. If an outage of one Store lasts longer than that, and another Store keeps the Stream from
+expiring, the first Store can write an append of a client or an Activity twice.
 
 ## Producers
 
@@ -250,7 +251,8 @@ Redis supplies the remaining retention time so the client clock need not match i
 
 Create starts retention. Only an append that writes a new batch restarts it.
 Reads, resends and creates of an existing Stream keep the expiry.
-`:log` and `:producers` expire together. The window of a Store never expires after them.
+`:log` and `:producers` expire together. With a `retention` below an hour, the window of a Store can
+expire after them.
 `:meta` remains for another 30 days.
 During that period all calls, including create, return `EXPIRED`.
 After metadata expires, reads return `NOT_FOUND` and create can reuse the id.

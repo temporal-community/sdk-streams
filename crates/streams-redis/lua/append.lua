@@ -88,9 +88,10 @@ end
 local expires = now + retention
 -- A refused command keeps the writes before it, so check the commands that run after the first
 -- `XADD` here.
-local keys = {log, producers, window}
+local keys = {log, producers}
 require_write('HSET', producers, 'f', '')
 require_write('SET', window, '')
+require_write('PEXPIREAT', window, expires)
 check_expiry(meta, keys, expires)
 local batches = redis.call('GET', window) or ''
 
@@ -180,6 +181,9 @@ local function append(call)
   redis.call('SET', window, batches)
   -- A resend writes no batch, so only this path starts the Retention again.
   expire_at(meta, keys, expires)
+  -- An outage of this Store can last longer than a short retention, while another Store keeps the
+  -- Stream from expiring. The retry after the outage still has to find its batch.
+  redis.call('PEXPIREAT', window, math.max(expires, now + TRY_KEPT))
   return {ms, seq}
 end
 
