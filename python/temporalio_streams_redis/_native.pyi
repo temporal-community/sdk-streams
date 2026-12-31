@@ -6,6 +6,7 @@ class Options(TypedDict):
     urls: list[str]
     cluster: bool
     key_prefix: str | None
+    buckets: int | None
     retention: timedelta | None
     fence: bool
     resend_window: int | None

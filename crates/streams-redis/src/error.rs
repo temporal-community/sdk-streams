@@ -1,6 +1,6 @@
 //! Error reasons determine whether a caller retries or stops.
 
-use crate::{StreamError, WireReason, proto::StreamErrorReason};
+use crate::{Buckets, StreamError, WireReason, proto::StreamErrorReason};
 use redis::{ErrorKind, ParsingError, RedisError, ServerErrorKind};
 
 /// An error of the Redis Store.
@@ -10,6 +10,28 @@ pub enum RedisStoreError {
     /// An option or a request has a value that the Store can't use.
     #[error("{0}")]
     Invalid(String),
+    /// The option `buckets` differs from the count that Redis has for the key prefix, so the Store
+    /// would look for each Stream in another bucket.
+    #[error(
+        "Redis has {recorded} buckets at {key}, and the option buckets is {option}. Each Store \
+         of a key prefix needs the count that the first one recorded"
+    )]
+    BucketsDiffer {
+        /// The key of the count.
+        key: String,
+        /// The count that the first Store of the key prefix recorded in Redis.
+        recorded: Buckets,
+        /// The count of the options.
+        option: Buckets,
+    },
+    /// The key of the count of buckets holds no count that the Store can use.
+    #[error("The count of buckets at {key} is unreadable: {detail}")]
+    BucketsUnreadable {
+        /// The key of the count.
+        key: String,
+        /// What is wrong with its value.
+        detail: String,
+    },
     /// Redis failed a call, or a script of the Store refused it.
     #[error(transparent)]
     Redis(#[from] RedisError),
@@ -27,7 +49,10 @@ impl RedisStoreError {
     /// Returns whether a later try of the same call may succeed with no change by an operator.
     pub(crate) fn can_pass(&self) -> bool {
         match self {
-            Self::Invalid(_) | Self::UnreadableAnswer(_) => false,
+            Self::Invalid(_)
+            | Self::BucketsDiffer { .. }
+            | Self::BucketsUnreadable { .. }
+            | Self::UnreadableAnswer(_) => false,
             Self::Redis(error) => !matches!(error.retry_method(), redis::RetryMethod::NoRetry),
             Self::Unavailable(_) => true,
         }
@@ -40,6 +65,11 @@ impl<R: WireReason> From<RedisStoreError> for StreamError<R> {
         let error = match error {
             RedisStoreError::Invalid(message) => return Self::invalid_argument(message),
             RedisStoreError::Unavailable(message) => return Self::store_unavailable(message),
+            // The count of buckets is part of the setup, and one `SET` by an operator repairs the
+            // whole prefix.
+            RedisStoreError::BucketsDiffer { .. } | RedisStoreError::BucketsUnreadable { .. } => {
+                return Self::store_unavailable(error.to_string());
+            }
             RedisStoreError::UnreadableAnswer(_) => return Self::store_corrupt(error.to_string()),
             RedisStoreError::Redis(error) => error,
         };
@@ -77,13 +107,13 @@ fn stopped_by_redis(detail: &str) -> bool {
 
 fn outage(error: &RedisError) -> String {
     match error.kind() {
-        // Redis 7.0 added `EVALSHA_RO` and the flags of a script, which the Store's reads need.
+        // Redis 7.0 added `EVALSHA_RO`, the flags of a script, and `SET` with both `NX` and `GET`.
         ErrorKind::Server(ServerErrorKind::ResponseError)
-            if error
-                .detail()
-                .is_some_and(|detail| detail.contains("unknown command")) =>
+            if error.detail().is_some_and(|detail| {
+                detail.contains("unknown command") || detail == "syntax error"
+            }) =>
         {
-            format!("Redis doesn't know a command of the Store, which needs Redis 7.0: {error}")
+            format!("Redis refused a command of the Store, which needs Redis 7.0: {error}")
         }
         // Script results are decoded separately, so this is a protocol failure.
         ErrorKind::Parse => format!(
@@ -178,8 +208,13 @@ pub(crate) mod tests {
             AppendReason::Other(AnyReason::StoreUnavailable)
         );
         assert!(not_redis.message.contains("another service"), "{not_redis}");
-        let old = AppendError::from(reply("ERR unknown command 'EVALSHA_RO', with args"));
-        assert_eq!(old.reason, AppendReason::Other(AnyReason::StoreUnavailable));
-        assert!(old.message.contains("needs Redis 7.0"), "{old}");
+        for text in [
+            "ERR unknown command 'EVALSHA_RO', with args",
+            "ERR syntax error",
+        ] {
+            let old = AppendError::from(reply(text));
+            assert_eq!(old.reason, AppendReason::Other(AnyReason::StoreUnavailable));
+            assert!(old.message.contains("needs Redis 7.0"), "{old}");
+        }
     }
 }

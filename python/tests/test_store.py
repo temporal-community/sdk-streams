@@ -325,10 +325,23 @@ async def test_a_tls_server_is_reached(tmp_path: Path, monkeypatch: pytest.Monke
         server.stop()
 
 
+async def test_the_count_of_buckets_reaches_the_store(redis: Redis):
+    prefix = f"test-{uuid.uuid4()}"
+    store = RedisStreamStore(redis.url, key_prefix=prefix, buckets=1)
+    await store.create_stream(
+        CreateStreamRequest(stream_id="s"), request_id="", context=CONTEXT
+    )
+    # Redis has the count of the Store, and with one bucket each Stream is in bucket 0.
+    assert redis.command("GET", f"{prefix}:{{{prefix}/buckets}}") == "$1\r\n1\r\n"
+    meta = f"{prefix}:{{{prefix}/0}}:s:meta"
+    assert redis.command("HGET", meta, "v") == "$1\r\n1\r\n"
+
+
 @pytest.mark.parametrize(
     "options, named",
     [
         ({"key_prefix": ""}, "key_prefix"),
+        ({"buckets": 0}, "buckets"),
         ({"retention": timedelta(0)}, "retention"),
         ({"resend_window": 0}, "resend_window"),
         ({"response_timeout": timedelta(0)}, "response_timeout"),

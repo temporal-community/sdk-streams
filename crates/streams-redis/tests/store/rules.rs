@@ -1,12 +1,14 @@
 //! The rules of a Stream, over generated calls. The test keeps what it sent and what was
 //! answered, states the rule of each call on that, and compares the whole answer.
 
-use crate::support::{Cluster, Redis, Rng, client, keys, seeds, snapshot, standalone};
+use crate::support::{
+    Cluster, NOTIFIERS, Redis, Rng, client, keys, outbox, seeds, snapshot, standalone, watch,
+};
 use futures_util::future::join_all;
 use prost::{Message, encoding::message::encoded_len};
 use redis::aio::ConnectionLike;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     num::NonZeroUsize,
     sync::Arc,
 };
@@ -30,7 +32,7 @@ const WINDOWS: [usize; 2] = [2, 3];
 /// The calls of one seed. All the Producers share them, so more Producers need more calls for a
 /// seed to append again as often from one attempt.
 const STEPS: usize = 160;
-const STREAMS: [&str; 2] = ["a}{%é", "b"];
+const STREAMS: [&str; 2] = ["a}{%é:{x/9}:\n\0", "b"];
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Redis"]
@@ -103,6 +105,10 @@ struct Known {
     /// The request id and the answer of the newest batches of each Store of the run, the newest
     /// first.
     windows: [VecDeque<(String, AppendRecordsResponse)>; 2],
+    /// The notifiers with a watch that no written Record followed yet.
+    watched: Vec<&'static str>,
+    /// The notifiers that find the Stream in the outbox of its bucket.
+    due: BTreeSet<&'static str>,
 }
 
 impl Known {
@@ -124,6 +130,8 @@ enum Call {
     /// Leaves the newest Record of the Stream an hour ahead of the clock of Redis, as a clock
     /// that stepped back does.
     StepClockBack(String),
+    /// Leaves watches of these notifiers on the Stream, after they took it out of the outbox.
+    Watch(String, Vec<&'static str>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -169,7 +177,7 @@ struct Run<C> {
 impl<C: ConnectionLike> Run<C> {
     fn new(options: &impl Fn() -> RedisStoreOptions, admin: C, seed: u64) -> Self {
         let mut rng = Rng::new(seed);
-        let prefix = format!("rules-{seed}");
+        let prefix = format!("rules:{seed}");
         // Each Store has its own fence and window, so a Stream gets writes of both settings.
         let stores = [(); 2].map(|()| {
             let (fence, window) = (rng.pick(&[Fence::Off, Fence::On]), rng.pick(&WINDOWS));
@@ -229,6 +237,8 @@ impl<C: ConnectionLike> Run<C> {
                         Expected::NewBatch => self.accept(&call, via, answer, &context),
                     }
                 }
+                self.check_watches(&format!("seed {seed}, step {step}"))
+                    .await;
                 continue;
             }
             let call = self.next_call();
@@ -248,6 +258,7 @@ impl<C: ConnectionLike> Run<C> {
                 Expected::Written(wanted) => assert_eq!(answer, wanted, "{context}"),
                 Expected::NewBatch => self.accept(&call, via, answer, &context),
             }
+            self.check_watches(&context).await;
         }
         for stream_id in STREAMS {
             self.read_all(stream_id).await;
@@ -271,6 +282,11 @@ impl<C: ConnectionLike> Run<C> {
             59..66 => Call::Describe(DescribeStreamRequest { stream_id }),
             66..68 => Call::LoseLog(stream_id),
             68..70 => Call::StepClockBack(stream_id),
+            70..78 => {
+                let mut notifiers = NOTIFIERS.to_vec();
+                notifiers.retain(|_| self.rng.chance(60));
+                Call::Watch(stream_id, notifiers)
+            }
             _ => {
                 let after_offset = self.next_after(&stream_id);
                 let after = self.known[&stream_id].records.iter();
@@ -439,6 +455,27 @@ impl<C: ConnectionLike> Run<C> {
                 });
                 return None;
             }
+            Call::Watch(stream_id, notifiers) => {
+                let known = self.known.get_mut(stream_id).unwrap();
+                // Only a Stream that exists has a watch.
+                known.created_by.as_ref()?;
+                for notifier in notifiers {
+                    known.due.remove(notifier);
+                    if !known.watched.contains(notifier) {
+                        known.watched.push(notifier);
+                    }
+                    let _: i64 = redis::cmd("ZREM")
+                        .arg(outbox(&self.prefix, stream_id))
+                        .arg(format!("{notifier}{stream_id}"))
+                        .query_async(&mut self.admin)
+                        .await
+                        .unwrap();
+                }
+                if !known.watched.is_empty() {
+                    watch(&mut self.admin, &self.prefix, stream_id, &known.watched).await;
+                }
+                return None;
+            }
         };
         Some(stream_id.clone())
     }
@@ -521,7 +558,9 @@ impl<C: ConnectionLike> Run<C> {
                 }
                 Expected::Unchanged(Answer::Page(page(known, request)))
             }
-            Call::LoseLog(_) | Call::StepClockBack(_) => unreachable!("a fault has no answer"),
+            Call::LoseLog(_) | Call::StepClockBack(_) | Call::Watch(..) => {
+                unreachable!("a fault has no answer")
+            }
         }
     }
 
@@ -546,7 +585,7 @@ impl<C: ConnectionLike> Run<C> {
             Call::Describe(request) => {
                 answer(runtime.describe_stream(request).await, Answer::Described)
             }
-            Call::LoseLog(_) | Call::StepClockBack(_) => {
+            Call::LoseLog(_) | Call::StepClockBack(_) | Call::Watch(..) => {
                 unreachable!("a fault is no call of the Store")
             }
         }
@@ -596,6 +635,36 @@ impl<C: ConnectionLike> Run<C> {
         let window = &mut known.windows[via];
         window.push_front((request_id.clone(), appended.clone()));
         window.truncate(self.stores[via].window);
+        known.due.extend(known.watched.drain(..));
+    }
+
+    /// Compares the watches of each Stream and the outboxes with the ones that the test knows. A
+    /// notifier that is in neither of them would miss the next Record.
+    async fn check_watches(&mut self, context: &str) {
+        for stream_id in STREAMS {
+            let known = &self.known[stream_id];
+            let [meta, ..] = keys(&self.prefix, stream_id);
+            let mut pipe = redis::pipe();
+            pipe.cmd("HGET").arg(meta).arg("watched");
+            // Members with one score are in byte order, so a notifier can take its range.
+            pipe.cmd("ZRANGEBYSCORE")
+                .arg(outbox(&self.prefix, stream_id));
+            pipe.arg(0).arg(0);
+            let (watched, mut due): (Option<String>, BTreeSet<String>) =
+                pipe.query_async(&mut self.admin).await.unwrap();
+            assert_eq!(
+                watched.unwrap_or_default(),
+                known.watched.concat(),
+                "{context}"
+            );
+            // The two Streams can share a bucket.
+            due.retain(|member| member[32..] == *stream_id);
+            let wanted = known
+                .due
+                .iter()
+                .map(|notifier| format!("{notifier}{stream_id}"));
+            assert_eq!(due, wanted.collect(), "{context}");
+        }
     }
 
     /// Reads a Stream to its end, in pages of random sizes, and compares the Records with the

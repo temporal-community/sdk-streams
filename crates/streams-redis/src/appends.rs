@@ -208,7 +208,8 @@ impl Sender {
     // It sends the next request after the answer of the one before, or once no caller of that one
     // is left. The try numbers then keep a late try of it from writing after the next.
     async fn run(self) {
-        let keys = StreamKeys::new(&self.link.settings.key_prefix, &self.stream_id);
+        let settings = &self.link.settings;
+        let keys = StreamKeys::new(&settings.key_prefix, settings.buckets, &self.stream_id);
         loop {
             let calls = self.next_request();
             if calls.is_empty() {
@@ -269,20 +270,23 @@ impl Request<'_> {
 
     /// Returns the places of the open calls and their script with the number of a new try, or none
     /// when no call is open. Call it right before the hand-off, so a call dropped before stays out.
-    fn script(&self) -> Option<(Vec<usize>, ScriptCall)> {
+    fn script(&self, outbox: Outbox) -> Option<(Vec<usize>, ScriptCall)> {
         let at = self.open();
         if at.is_empty() {
             return None;
         }
         let batches: Vec<_> = at.iter().map(|&at| &self.calls[at].batch).collect();
         let (keys, settings) = (self.keys, self.settings);
-        let script_keys = [
+        let mut script_keys = vec![
             keys.meta(),
             keys.log(),
             keys.producers(),
             keys.tries(self.tries.store),
             keys.window(self.tries.store),
         ];
+        if let Outbox::Sent = outbox {
+            script_keys.push(keys.outbox());
+        }
         let args = AppendArgs {
             fence: settings.fence,
             window: settings.resend_window,
@@ -291,6 +295,14 @@ impl Request<'_> {
         };
         Some((at, ScriptCall::write(&scripts::APPEND, &script_keys, args)))
     }
+}
+
+/// Whether a try has the outbox of the bucket among its keys. Only an append to a Stream with
+/// watches needs it, and Redis can refuse a try with it while the slot of the bucket migrates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outbox {
+    LeftOut,
+    Sent,
 }
 
 /// Why a try of a request failed, so that a later try may pass.
@@ -303,10 +315,12 @@ enum Failure {
     Outage,
 }
 
-/// The pauses between the tries of one request, and the failure of the last try.
+/// The pauses between the tries of one request, the failure of the last try, and whether the next
+/// one has the outbox.
 struct Pauses {
     next: Duration,
     last: Option<Failure>,
+    outbox: Outbox,
 }
 
 impl Default for Pauses {
@@ -314,6 +328,7 @@ impl Default for Pauses {
         Self {
             next: FIRST_PAUSE,
             last: None,
+            outbox: Outbox::LeftOut,
         }
     }
 }
@@ -326,7 +341,13 @@ impl Pauses {
         error: RedisStoreError,
         tries: &Tries,
     ) -> Result<Option<Duration>, AppendError> {
+        self.outbox = Outbox::LeftOut;
         let newest = match &error {
+            // Only a try without the outbox gets this error, so it can't repeat.
+            RedisStoreError::Redis(refused) if refused.code() == Some("WATCHED") => {
+                self.outbox = Outbox::Sent;
+                return Ok(None);
+            }
             RedisStoreError::Redis(refused) if refused.code() == Some("LATE_TRY") => refused
                 .detail()
                 .and_then(|detail| detail.split(' ').next()?.parse().ok()),
@@ -368,6 +389,7 @@ enum Tried<T> {
 /// The append script and the `WAIT` after it, on a connection of the pool.
 struct AppendAndWait<'a, 'b> {
     request: &'a Request<'b>,
+    outbox: Outbox,
     wait: Wait,
 }
 
@@ -377,7 +399,7 @@ impl PooledCall<Shared> for AppendAndWait<'_, '_> {
 
     // A free connection can take a while, so the script leaves out the calls dropped meanwhile.
     async fn run(&self, conn: &mut Shared) -> RedisResult<Self::Answer> {
-        let Some((at, call)) = self.request.script() else {
+        let Some((at, call)) = self.request.script(self.outbox) else {
             return Ok(Tried::Unsent);
         };
         let answer = call.run_and_wait(conn, self.wait).await?;
@@ -406,7 +428,7 @@ impl Sender {
                 if request.gone() {
                     break Ok(Tried::Unsent);
                 }
-                let error = match self.link.append(&request).await {
+                let error = match self.link.append(&request, pauses.outbox).await {
                     Ok(tried) => break Ok(tried),
                     Err(error) => error,
                 };
@@ -451,17 +473,26 @@ impl Sender {
 
 impl Link {
     /// Runs the append script once for the calls that a request sends.
-    async fn append(&self, request: &Request<'_>) -> RedisStoreResult<Tried<Vec<Appended>>> {
+    async fn append(
+        &self,
+        request: &Request<'_>,
+        outbox: Outbox,
+    ) -> RedisStoreResult<Tried<Vec<Appended>>> {
+        self.check_buckets(CallKind::Write).await?;
         let conns = self.conns().await?;
         let (at, answer, waited) = match self.settings.wait {
             None => {
-                let Some((at, call)) = request.script() else {
+                let Some((at, call)) = request.script(outbox) else {
                     return Ok(Tried::Unsent);
                 };
                 (at, call.run(&mut conns.shared()).await?, None)
             }
             Some(wait) => {
-                let write = AppendAndWait { request, wait };
+                let write = AppendAndWait {
+                    request,
+                    outbox,
+                    wait,
+                };
                 let Tried::Answered(at, (answer, acknowledged)) =
                     conns.write_and_wait(&write).await?
                 else {
@@ -515,18 +546,23 @@ mod tests {
     #[test]
     fn a_late_try_goes_again_at_once_unless_the_one_before_was_late_too() {
         let late = "LATE_TRY 7 is a later try of this Store that reached Redis first";
+        let watched = "WATCHED The Stream has watches, so the append needs the outbox";
         let outage = "TRYAGAIN Multiple keys request during rehashing of slot";
         let corrupt = "STREAM_ERROR_REASON_STORE_CORRUPT Invalid try number";
         let (now, ms) = (Ok(None), |ms| Ok(Some(Duration::from_millis(ms))));
         let outages = [ms(100), ms(200), ms(400), ms(800), ms(1000), ms(1000)];
         let refused = Err(AppendReason::Other(AnyReason::StoreCorrupt));
-        let cases: [(&[&str], &[Result<_, _>]); 6] = [
+        let cases: [(&[&str], &[Result<_, _>]); 9] = [
             (&[late], &[now]),
             (&[late, late, late], &[now, ms(100), ms(200)]),
             (&[outage, late, outage], &[ms(100), now, ms(200)]),
             (&[late, outage, late, late], &[now, ms(100), now, ms(200)]),
             (&[outage; 6], &outages),
             (&[corrupt], &[refused]),
+            (&[watched, outage], &[now, ms(100)]),
+            (&[watched, outage, watched], &[now, ms(100), now]),
+            // Two Stores with one id don't spin on a Stream with watches either.
+            (&[late, watched, late, watched], &[now, now, ms(100), now]),
         ];
         for (replies, wanted) in cases {
             let (mut pauses, tries) = (Pauses::default(), Tries::default());
@@ -537,6 +573,8 @@ mod tests {
             };
             let got: Vec<_> = replies.iter().map(pause).collect();
             assert_eq!(got, wanted, "{replies:?}");
+            let sent = replies.last() == Some(&watched);
+            assert_eq!(pauses.outbox == Outbox::Sent, sent, "{replies:?}");
             if replies.contains(&late) {
                 assert_eq!(tries.next(), 8, "{replies:?}");
             }

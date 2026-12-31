@@ -6,8 +6,8 @@ use crate::{
     order::{by, records},
     reads::{page, until_blocked, waiting},
     support::{
-        Cluster, NoRequestId, Proxy, Redis, append, client, create, describe, keys, read, reason,
-        runtime, store_keys,
+        Cluster, NOTIFIERS, NoRequestId, Proxy, Redis, admin, append, base, client, create,
+        describe, keys, outbox, read, reason, runtime, store_keys, watch,
     },
 };
 use redis::aio::ConnectionLike;
@@ -70,23 +70,41 @@ fn each_script_calls_the_commands_that_the_docs_list() {
     ];
     // The Store sends these itself, to run a script and to load one that Redis lacks.
     let sent = |command: &String| command.starts_with("+evalsha") || command == "+script|load";
-    for (role, scripts) in [(PRODUCER, &writes[..]), (READER, &reads[..])] {
+    // It also sends one command itself to check the count of buckets.
+    for (role, scripts, count) in [
+        (PRODUCER, &writes[..], "+set"),
+        (READER, &reads[..], "+get"),
+    ] {
         let listed = documented(role, None).into_iter().filter(|c| !sent(c));
         let listed: BTreeSet<String> = listed.collect();
-        let called: BTreeSet<String> = scripts.iter().flat_map(|script| called(script)).collect();
-        assert_eq!(listed, called, "{role}");
+        let mut needed: BTreeSet<String> =
+            scripts.iter().flat_map(|script| called(script)).collect();
+        needed.insert(count.to_string());
+        assert_eq!(listed, needed, "{role}");
     }
 }
 
-/// Makes a Redis user with the password `pw`, a key pattern and the commands of the given rules.
-async fn user(admin: &mut impl ConnectionLike, name: &str, keys: &str, rules: &[&Vec<String>]) {
+/// What a user of each role may use. It's all keys of the prefix, and for a Producer its channels.
+const WRITES: &[&str] = &["~", "&"];
+const READS: &[&str] = &["%R~"];
+
+/// Makes a Redis user with the password `pw`, the patterns of a role and the commands of the given
+/// rules.
+async fn user(
+    admin: &mut impl ConnectionLike,
+    name: &str,
+    patterns: &[&str],
+    rules: &[&Vec<String>],
+) {
     let mut acl = redis::cmd("ACL");
     acl.arg("SETUSER")
         .arg(name)
         .arg("reset")
         .arg("on")
         .arg(">pw");
-    acl.arg(format!("{keys}{PREFIX}:*"));
+    for pattern in patterns {
+        acl.arg(format!("{pattern}{PREFIX}:*"));
+    }
     for commands in rules {
         acl.arg(commands);
     }
@@ -107,6 +125,8 @@ async fn run_roles(producer: &StreamRuntime, reader: &Arc<StreamRuntime>, blocks
     let waiting_reader = reader.clone();
     let read_ahead = tokio::spawn(async move { waiting_reader.read_records(&request).await });
     until_blocked(blocks_on, 1).await;
+    // An append to a Stream with a watch runs every command of a Producer.
+    watch(&mut admin(blocks_on).await, PREFIX, "s", &NOTIFIERS).await;
     let first = producer.append_no_id(&append("s", &[b"a"])).await.unwrap();
     assert_eq!(
         read_ahead.await.unwrap(),
@@ -131,13 +151,13 @@ async fn a_user_with_the_documented_access_runs_its_role() {
     let (writes, reads) = (documented(PRODUCER, None), documented(READER, None));
     let waits = documented(PRODUCER, Some("wait"));
     let blocks = documented(READER, Some("waits"));
-    user(&mut admin, "producer", "~", &[&writes, &waits]).await;
-    user(&mut admin, "reader", "%R~", &[&reads, &blocks]).await;
+    user(&mut admin, "producer", WRITES, &[&writes, &waits]).await;
+    user(&mut admin, "reader", READS, &[&reads, &blocks]).await;
     let producer = store("producer", Some(WaitForReplicas::new(NonZeroUsize::MIN)));
     run_roles(&producer, &store("reader", None), &redis.url()).await;
 
     // Read access to the keys doesn't let a user write, whatever its commands are.
-    user(&mut admin, "read-only", "%R~", &[&writes]).await;
+    user(&mut admin, "read-only", READS, &[&writes]).await;
     let read_only = store("read-only", None);
     let unavailable = StreamErrorReason::StoreUnavailable;
     assert_eq!(
@@ -153,7 +173,7 @@ async fn a_user_with_the_documented_access_runs_its_role() {
     assert!(!exists);
 
     // The write of a user without `+wait` stands, so the caller must learn which command failed.
-    user(&mut admin, "no-wait", "~", &[&writes]).await;
+    user(&mut admin, "no-wait", WRITES, &[&writes]).await;
     let no_wait = store("no-wait", Some(WaitForReplicas::new(NonZeroUsize::MIN)));
     let error = no_wait.create_no_id(&create("w")).await.unwrap_err();
     assert_eq!(StreamErrorReason::from(error.reason), unavailable);
@@ -170,8 +190,8 @@ async fn a_user_with_the_documented_access_runs_its_role_on_a_cluster() {
     // Each node has its own users.
     for node in &cluster.nodes {
         let mut admin = node.admin().await;
-        user(&mut admin, "producer", "~", &[&writes, &on_cluster]).await;
-        user(&mut admin, "reader", "%R~", &[&reads, &blocks, &on_cluster]).await;
+        user(&mut admin, "producer", WRITES, &[&writes, &on_cluster]).await;
+        user(&mut admin, "reader", READS, &[&reads, &blocks, &on_cluster]).await;
     }
     let store = |user: &str| {
         let url = format!("redis://{user}:pw@127.0.0.1:{}", cluster.seed_port());
@@ -227,17 +247,21 @@ async fn a_call_dropped_while_its_user_lacks_a_command_on_one_key_is_not_written
     // This Store loads the script, so each try below is one script call.
     let loads = store(RedisServers::Standalone(redis.url().parse().unwrap()), None);
     // The commands that an append runs on the meta key, the log, the Producers, the newest try of
-    // the Store and its window. It runs `TIME` too.
-    let runs: [&[&str]; 5] = [
-        &["+hmget", "+hset", "+pexpireat"],
+    // the Store, its window and the outbox. It runs `TIME` and `PUBLISH` too.
+    let runs: [&[&str]; 6] = [
+        &["+hmget", "+hset", "+hdel", "+pexpireat"],
         &["+xrange", "+xadd", "+pexpireat"],
         &["+hget", "+hset", "+pexpireat"],
         &["+hget", "+hset", "+pexpireat"],
         &["+get", "+set", "+pexpireat"],
+        &["+zadd"],
     ];
+    let channels = format!("&{PREFIX}:*");
+    let no_key = ["+time", "+publish", &channels];
     let on_keys: Vec<_> = documented(PRODUCER, None)
         .into_iter()
-        .filter(|c| !["+evalsha", "+script|load", "+time"].contains(&c.as_str()))
+        .filter(|c| !["+evalsha", "+script|load"].contains(&c.as_str()))
+        .filter(|c| !no_key.contains(&c.as_str()))
         .collect();
     let run: BTreeSet<_> = runs
         .iter()
@@ -246,7 +270,8 @@ async fn a_call_dropped_while_its_user_lacks_a_command_on_one_key_is_not_written
     assert_eq!(run, on_keys.iter().map(String::as_str).collect());
     let lacks = runs.iter().enumerate();
     let lacks = lacks.flat_map(|(at, commands)| commands.iter().map(move |c| (Some(at), *c)));
-    for (n, (at, lacked)) in [(None, "+time")].into_iter().chain(lacks).enumerate() {
+    let lacks = no_key.map(|c| (None, c)).into_iter().chain(lacks);
+    for (n, (at, lacked)) in lacks.enumerate() {
         let stream_id = format!("s{n}");
         loads.create_no_id(&create(&stream_id)).await.unwrap();
         // A Record makes the script read the log with `XRANGE`.
@@ -254,7 +279,8 @@ async fn a_call_dropped_while_its_user_lacks_a_command_on_one_key_is_not_written
         loads.append_no_id(&warm).await.unwrap();
         let [meta, log, producers] = keys(PREFIX, &stream_id);
         let [tries, window] =
-            ["tries", "window"].map(|kind| format!("{PREFIX}:{{{stream_id}}}:{kind}:*"));
+            ["tries", "window"].map(|kind| format!("{}:{kind}:*", base(PREFIX, &stream_id)));
+        let outbox = outbox(PREFIX, &stream_id);
         let name = format!("u{n}");
         let mut acl = redis::cmd("ACL");
         acl.arg("SETUSER")
@@ -263,10 +289,11 @@ async fn a_call_dropped_while_its_user_lacks_a_command_on_one_key_is_not_written
             .arg("on")
             .arg(">pw");
         acl.arg("~*").arg("+evalsha");
-        if lacked != "+time" {
-            acl.arg("+time");
-        }
-        for (place, key) in [meta, log, producers, tries, window].iter().enumerate() {
+        // An append sends the count of buckets with `SET` before its script.
+        acl.arg(format!("(~{PREFIX}:{{{PREFIX}/buckets}} +set)"));
+        acl.arg(no_key.iter().filter(|c| **c != lacked).collect::<Vec<_>>());
+        let on = [meta, log, producers, tries, window, outbox];
+        for (place, key) in on.iter().enumerate() {
             let allowed = on_keys.iter().filter(|c| at != Some(place) || *c != lacked);
             let allowed: Vec<_> = allowed.map(String::as_str).collect();
             acl.arg(format!("(~{key} {})", allowed.join(" ")));
@@ -288,7 +315,8 @@ async fn a_call_dropped_while_its_user_lacks_a_command_on_one_key_is_not_written
             .arg("SETUSER")
             .arg(&name)
             .arg("allcommands")
-            .arg("allkeys");
+            .arg("allkeys")
+            .arg("allchannels");
         let _: () = grant.query_async(&mut admin).await.unwrap();
         later.await.unwrap();
         let data = records(&loads, &stream_id).await;

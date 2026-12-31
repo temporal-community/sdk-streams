@@ -1,10 +1,11 @@
-//! What the Store answers to a newer format, a lost reply, a server that isn't up yet, and a
-//! wrong setup.
+//! What the Store answers to a newer format, a lost reply, a server that isn't up yet, a wrong
+//! setup, and another count of buckets.
 
 use crate::support::{
-    MADE, NoRequestId, Proxy, Redis, append, create, describe, free_port, keys, read, reason,
+    MADE, NoRequestId, Proxy, Redis, append, base, create, describe, free_port, keys, read, reason,
     runtime, send_raw, snapshot, standalone, store_keys,
 };
+use futures_util::FutureExt;
 use std::{future::Future, time::Duration};
 use temporalio_streams_redis::{AnyReason, RedisStoreError, StreamError, proto::StreamErrorReason};
 use tokio::{
@@ -325,6 +326,132 @@ async fn a_wrong_setup_is_an_outage_that_says_its_cause() {
     assert!(message.contains("another service"), "{message}");
 }
 
+const COUNT_KEY: &str = "temporal-streams:{temporal-streams/buckets}";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Redis"]
+async fn a_store_keeps_a_stream_in_the_bucket_of_its_own_count() {
+    let redis = Redis::start(&[]);
+    let mut options = standalone(redis.url());
+    options.buckets = 1000.try_into().unwrap();
+    let store = runtime(options);
+    // An append with another count than the create would find no Stream.
+    store.create_no_id(&create("s")).await.unwrap();
+    store.append_no_id(&append("s", &[b"a"])).await.unwrap();
+    // `s` is in bucket 461 of 1000, and in bucket 61 of the default 64.
+    let mut written: Vec<String> = redis::cmd("KEYS")
+        .arg("*")
+        .query_async(&mut redis.admin().await)
+        .await
+        .unwrap();
+    written.retain(|key| !key.starts_with("temporal-streams:{temporal-streams/461}:s:"));
+    assert_eq!(written, [COUNT_KEY]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Redis"]
+async fn a_store_with_another_count_of_buckets_is_an_outage() {
+    let redis = Redis::start(&[]);
+    let proxy = Proxy::start(redis.port).await;
+    let mut admin = redis.admin().await;
+    let with = |url: String, buckets: usize| {
+        let mut options = standalone(url);
+        options.buckets = buckets.try_into().unwrap();
+        runtime(options)
+    };
+    // A read before the first write of the prefix finds no Stream, and records no count.
+    let other = with(proxy.url(), 32);
+    let read_first = other.read_records(&read("s", &[])).await;
+    assert_eq!(reason(read_first), StreamErrorReason::NotFound);
+    // A create alone records the count.
+    let store = with(redis.url(), 64);
+    store.create_no_id(&create("s")).await.unwrap();
+    let before = snapshot(&mut admin, "temporal-streams", "s").await;
+
+    // The create records no count over the first, and its answer is the first count.
+    let messages = [
+        outage(other.create_no_id(&create("t")).await.unwrap_err()),
+        outage(other.read_records(&read("s", &[])).await.unwrap_err()),
+        outage(other.describe_stream(&describe("s")).await.unwrap_err()),
+    ];
+    for message in messages {
+        let named = message.contains(&format!("has 64 buckets at {COUNT_KEY}"));
+        assert!(named && message.contains("is 32"), "{message}");
+    }
+    // An append waits as through any outage, and each try sends the count again.
+    let sets = proxy.sets();
+    let request = append("s", &[b"b"]);
+    let mut appended = Box::pin(other.append_records(&request, ""));
+    proxy.until_sets(sets + 2).await;
+    assert!(appended.as_mut().now_or_never().is_none());
+    drop(appended);
+    assert_eq!(snapshot(&mut admin, "temporal-streams", "s").await, before);
+    let stream = format!("{}:", base("temporal-streams", "s"));
+    let all: Vec<String> = redis::cmd("KEYS")
+        .arg("*")
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    let rest: Vec<_> = all.iter().filter(|key| !key.starts_with(&stream)).collect();
+    assert_eq!(rest, [COUNT_KEY]);
+    let recorded: String = redis::cmd("GET")
+        .arg(COUNT_KEY)
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(recorded, "64");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Redis"]
+async fn an_unreadable_count_of_buckets_is_an_outage_until_an_operator_sets_it() {
+    let redis = Redis::start(&[]);
+    let proxy = Proxy::start(redis.port).await;
+    let mut admin = redis.admin().await;
+    runtime(standalone(redis.url()))
+        .create_no_id(&create("s"))
+        .await
+        .unwrap();
+    let unreadable = [
+        (redis::Cmd::set(COUNT_KEY, 0), "0 is outside 1 to 1024"),
+        (redis::Cmd::set(COUNT_KEY, "x"), "\"x\""),
+        (redis::Cmd::hset(COUNT_KEY, "n", 64), "wrong kind of value"),
+    ];
+    // The Store never keeps an unreadable count, so its calls read it each time.
+    let store = runtime(standalone(proxy.url()));
+    for (value, held) in unreadable {
+        let _: () = redis::Cmd::del(COUNT_KEY)
+            .query_async(&mut admin)
+            .await
+            .unwrap();
+        let _: () = value.query_async(&mut admin).await.unwrap();
+        let messages = [
+            outage(store.create_no_id(&create("t")).await.unwrap_err()),
+            outage(store.read_records(&read("s", &[])).await.unwrap_err()),
+            outage(store.describe_stream(&describe("s")).await.unwrap_err()),
+        ];
+        for message in messages {
+            assert!(
+                message.contains(COUNT_KEY) && message.contains(held),
+                "{message}"
+            );
+        }
+    }
+    // An append waits as through any outage, and one `SET` of the count lets it through.
+    let sets = proxy.sets();
+    let request = append("s", &[b"a"]);
+    let appended = store.append_no_id(&request);
+    let repaired = async {
+        proxy.until_sets(sets + 2).await;
+        let _: () = redis::Cmd::set(COUNT_KEY, 64)
+            .query_async(&mut admin)
+            .await
+            .unwrap();
+    };
+    let (appended, ()) = tokio::join!(appended, repaired);
+    appended.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Redis"]
 async fn rejected_writes_leave_the_stream_and_its_expiries_intact() {
@@ -340,7 +467,7 @@ async fn rejected_writes_leave_the_stream_and_its_expiries_intact() {
         cmd.arg("SETUSER").arg("writer").arg(rules);
         cmd
     };
-    writer(&["on", ">local-test", "~*", "+@all", "-pexpireat"])
+    writer(&["on", ">local-test", "~*", "&*", "+@all", "-pexpireat"])
         .query_async::<()>(&mut admin)
         .await
         .unwrap();
