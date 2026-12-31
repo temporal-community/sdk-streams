@@ -74,19 +74,19 @@ an Activity that another Store sends again is written again.
 `crates/streams-redis/docs/redis.md` describes what the Store keeps in Redis, and the access that
 its Redis user needs.
 
-A Workflow that reads a Stream reads the same Records again each time it replays, also after a
-reset. Retention starts at the create, and only an append that writes a batch restarts it. A read
-doesn't. So set `retention` to cover the time from the last append until the History of
-each Workflow that reads the Stream is deleted. Expired Records cannot be recovered for replay.
+Retention starts at the create, and only an append that writes a batch restarts it. A read doesn't.
+So set `retention` to cover the time from the last append until the last read of a client or an
+Activity. Expired Records cannot be recovered.
 
 ## Checks
 
 Every call goes through the copy of Core's Stream runtime in the Redis crate. It checks the
-request and the response. SDK Core runs the same checks for the appends and reads of Workflow
-code, so those calls are checked twice.
+request and the response. SDK Core runs the same checks for the appends of Workflow code, so those
+calls are checked twice.
 
 ## Limits
 
+- Workflow code can append to a Stream of this Store, but it can't read one yet.
 - The package has no limit of a batch. The limits are `max_record_bytes`, `max_batch_bytes` and
   `max_batch_records` of the SDK's `StreamConfig`, and the SDK checks each append against them.
 - A `rediss://` URL verifies the server against the root certificates of the system. A private

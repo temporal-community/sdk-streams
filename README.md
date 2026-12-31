@@ -67,10 +67,11 @@ Records that the Store didn't write before for its Workflow Task attempt. An app
 an Activity that another Store sends again is written again.
 See the [operator guide](crates/streams-redis/docs/redis.md) for access, persistence and storage.
 
-A Workflow that reads a Stream reads the same Records again each time it replays, also after a
-reset. Retention starts at the create, and only an append that writes a batch restarts it. A read
-doesn't. So set `retention` to cover the time from the last append until the History of
-each Workflow that reads the Stream is deleted. Expired Records cannot be recovered for replay.
+Workflow code can append to a Stream of this Store, but it can't read one yet.
+
+Retention starts at the create, and only an append that writes a batch restarts it. A read doesn't.
+So set `retention` to cover the time from the last append until the last read of a client or an
+Activity. Expired Records cannot be recovered.
 
 ## Building
 
