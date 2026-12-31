@@ -99,8 +99,8 @@ impl ScriptCall {
     }
 }
 
-// The answer of an append has the refusal of each call as an item. Only an error in place of the
-// whole answer is an error of the script.
+// The script returns rejected appends as individual results. A top-level error means the script
+// itself failed.
 fn whole(answer: Value) -> RedisResult<Value> {
     match answer {
         Value::ServerError(error) => Err(error.into()),
@@ -166,8 +166,8 @@ impl ToRedisArgs for CreateArgs {
     }
 }
 
-/// One call of an append, as the script takes it. The Store builds it when the caller calls, so
-/// each try of the call has the same request key.
+/// An encoded append for the Lua script. The Store builds it once per call to reuse the request
+/// key across retries.
 pub(crate) struct Batch {
     pub(crate) field: Vec<u8>,
     pub(crate) attempt: AttemptKey,
@@ -195,7 +195,7 @@ impl ToRedisArgs for Batch {
     }
 }
 
-/// The calls of one append request, in the order of the calls.
+/// The arguments of the append script for one request, with the batches in call order.
 pub(crate) struct AppendArgs<'a> {
     pub(crate) fence: Fence,
     pub(crate) window: NonZeroUsize,
@@ -206,8 +206,8 @@ pub(crate) struct AppendArgs<'a> {
 impl ToRedisArgs for AppendArgs<'_> {
     fn write_redis_args<W: ?Sized + RedisWrite>(&self, out: &mut W) {
         self.fence.write_redis_args(out);
-        // A Lua number holds `window * 32` exactly only up to 2^53, so a window above `u32::MAX`
-        // counts as that. A value of Redis holds 512 MB, so no window has that many batches.
+        // Cap the window at `u32::MAX` to keep `window * 32` below Lua's exact integer limit of
+        // `2^53`. A 512 MB Redis value holds fewer entries than that.
         u32::try_from(self.window.get())
             .unwrap_or(u32::MAX)
             .write_redis_args(out);
@@ -249,12 +249,12 @@ impl FromRedisValue for Created {
     }
 }
 
-/// The answer of the append script for one call.
+/// The script result for one append.
 pub(crate) enum Appended {
-    /// The Stream has each Record of the batch, from this call or from a call before it. The id is
-    /// that of the last Record, if the Store still knows it.
+    /// All Records of the batch are in the Stream, from this request or a previous one. The id is
+    /// that of the last Record, or `None` if its offset is unknown.
     Written(Option<EntryId>),
-    /// The refusal of this call. The calls after it still ran.
+    /// An error for this append. The script continues with the other appends.
     Refused(RedisError),
 }
 

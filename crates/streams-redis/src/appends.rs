@@ -1,4 +1,5 @@
-//! The appends to a Stream wait in its queue, and one task per Stream writes them in call order.
+//! The appends of a Store. Each Stream has one queue and one sender task, which writes the appends
+//! in call order.
 
 use crate::{
     AnyReason, AppendError, AppendReason,
@@ -25,21 +26,22 @@ use std::{
 };
 use tokio::{runtime::Handle, sync::oneshot};
 
-// The first pause between the tries of a request. Each later pause doubles, up to the last.
+// Retry delays double from `FIRST_PAUSE` up to `LAST_PAUSE`.
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
 const LAST_PAUSE: Duration = Duration::from_secs(1);
 
-// Redis runs no other command while it runs a script, so a request holds a few MB at most.
+// Redis blocks other commands while a script runs, so a request has at most this many bytes of
+// Records. An append above the limit goes in a separate request.
 const REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
-// The script copies the window for each call, so its time grows with the calls of a request times
-// the window.
+// The script copies the window per append, so its cost grows with both the batch count and the
+// window size.
 const REQUEST_CALLS: usize = 64;
 
 /// The id of the last Record of a batch, if the Store knows it, or why the append failed.
 pub(crate) type Answer = Result<Option<EntryId>, AppendError>;
 
-/// A call that waits for its request, and where its answer goes.
+/// A queued batch and the channel for its result.
 struct Waiting {
     batch: Batch,
     answer: oneshot::Sender<Answer>,
@@ -47,7 +49,7 @@ struct Waiting {
 }
 
 impl Waiting {
-    /// Returns a call of `batch`, and the future that its caller awaits.
+    /// Creates a queued append and the future that receives its result.
     fn new(batch: Batch) -> (Self, Call) {
         let (answer, receiver) = oneshot::channel();
         let dropped = Arc::new(AtomicBool::new(false));
@@ -63,13 +65,13 @@ impl Waiting {
         (waiting, call)
     }
 
-    /// Returns whether the caller dropped the future of the call.
+    /// Returns whether the caller dropped its future.
     fn gone(&self) -> bool {
         self.dropped.load(Ordering::Acquire)
     }
 }
 
-/// The future of a call, which tells the sender of its Stream when the caller drops it.
+/// An append future that signals the sender when dropped.
 pub(crate) struct Call {
     answer: oneshot::Receiver<Answer>,
     dropped: Arc<AtomicBool>,
@@ -84,21 +86,20 @@ impl Future for Call {
 }
 
 impl Drop for Call {
-    // When callers drop calls newest first on one thread, `Release` here and `Acquire` in `gone`
-    // make a sender that sees a call dropped see each later call dropped too.
+    // When a thread drops futures from newest to oldest, a sender that observes a dropped future
+    // must also see all newer futures as dropped. Pair this `Release` with `Acquire` in `gone`.
     fn drop(&mut self) {
         self.dropped.store(true, Ordering::Release);
     }
 }
 
-/// The calls of one Stream that wait, and the sender that owns them.
+/// Pending appends for one Stream and the id of its sender.
 struct Queue {
     sender: u64,
     waiting: VecDeque<Waiting>,
 }
 
-/// The queues of the Streams that have calls, by Stream id. A Stream has a queue exactly while its
-/// sender runs.
+/// Active queues by Stream id. Each queue exists for the lifetime of its sender.
 #[derive(Default)]
 pub(crate) struct Queues {
     streams: Mutex<HashMap<String, Queue>>,
@@ -106,10 +107,11 @@ pub(crate) struct Queues {
     tries: Tries,
 }
 
-/// The tries of the appends of a Store. The script refuses a try that reaches Redis after a later
-/// try of the same Store, so a call that a lost try held can't land after a later call.
+/// The counter that numbers the append requests of a Store, retries included. Redis rejects a
+/// request that arrives after one with a higher number, so a delayed request can't write after a
+/// newer one.
 struct Tries {
-    // Random, since two Stores with one id refuse each other's tries and share a window.
+    // Random, since Stores with the same id would share a window and reject each other's requests.
     store: u128,
     last: AtomicU64,
 }
@@ -124,28 +126,27 @@ impl Default for Tries {
 }
 
 impl Tries {
-    /// Takes the number of a new try.
+    /// Returns the next request number.
     fn next(&self) -> u64 {
         self.last.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Takes in the number of a try of another Store with this id, so later tries pass it. Tries
-    /// of other Streams may have moved the count further, so it never goes down.
+    /// Advances the counter to at least `newest`. Requests on other Streams may have advanced it
+    /// further.
     fn pass(&self, newest: u64) {
         self.last.fetch_max(newest, Ordering::Relaxed);
     }
 }
 
 impl Queues {
-    /// Puts a call at the end of the queue of its Stream, and starts the sender of that queue if
-    /// none runs. The returned future gets the answer.
+    /// Queues an append, starts a sender if necessary and returns a future for the result.
     pub(crate) fn push(
         self: &Arc<Self>,
         link: &Arc<Link>,
         stream_id: &str,
         batch: Batch,
     ) -> RedisStoreResult<Call> {
-        // The sender starts at the call, before the caller polls the future.
+        // The sender starts here and not at the first poll of the future, to preserve call order.
         let runtime = Handle::try_current().map_err(|_| {
             RedisStoreError::Invalid("An append to the Redis Store needs a Tokio runtime".into())
         })?;
@@ -179,9 +180,9 @@ impl Queues {
     }
 }
 
-/// Takes the calls of the next request from the front of a queue. That's at most `window` and
-/// `REQUEST_CALLS` calls, and at most `REQUEST_BYTES` of Records unless the first call alone has
-/// more. The calls whose caller dropped the future leave the queue unsent.
+/// Takes the appends of the next request from the front of a queue, and removes the ones whose
+/// futures were dropped. A request has at most `window` and `REQUEST_CALLS` appends, and at most
+/// `REQUEST_BYTES` of Records. A first append above that size goes alone.
 fn next_request(waiting: &mut VecDeque<Waiting>, window: NonZeroUsize) -> Vec<Waiting> {
     waiting.retain(|call| !call.gone());
     let (mut count, mut bytes) = (0, 0);
@@ -195,8 +196,8 @@ fn next_request(waiting: &mut VecDeque<Waiting>, window: NonZeroUsize) -> Vec<Wa
     waiting.drain(..count).collect()
 }
 
-/// The task that writes the calls of the queue of one Stream. Its drop removes that queue, so a
-/// sender that ends early fails the calls that wait, and the next call starts a new sender.
+/// The task that writes queued appends for one Stream. Dropping it removes the queue and fails
+/// pending appends. The next append starts a new sender.
 struct Sender {
     id: u64,
     stream_id: String,
@@ -205,8 +206,9 @@ struct Sender {
 }
 
 impl Sender {
-    // It sends the next request after the answer of the one before, or once no caller of that one
-    // is left. The try numbers then keep a late try of it from writing after the next.
+    // Sends the next request after a reply, or after all callers of the current one dropped their
+    // futures. In the second case the old request can still reach Redis. If it arrives after the
+    // next one, Redis rejects it by its number.
     async fn run(self) {
         let settings = &self.link.settings;
         let keys = StreamKeys::new(&settings.key_prefix, settings.buckets, &self.stream_id);
@@ -219,15 +221,14 @@ impl Sender {
         }
     }
 
-    /// Returns the calls of the next request. When none is left, it removes the queue in the same
-    /// lock, so that a new call either finds this sender or starts the next one.
+    /// Returns the appends of the next request. Removes an empty queue under the same lock, so that
+    /// a concurrent append either finds this sender or starts a new one.
     fn next_request(&self) -> Vec<Waiting> {
         let mut streams = self.queues.streams.lock();
         let Some(queue) = streams.get_mut(&self.stream_id) else {
             return Vec::new();
         };
-        // A request has at most `resend_window` calls, so the window of the Store has each batch
-        // of a request that it sends again.
+        // Keep each request small enough for the window to hold every result on retry.
         let calls = next_request(&mut queue.waiting, self.link.settings.resend_window);
         if calls.is_empty() {
             streams.remove(&self.stream_id);
@@ -248,7 +249,7 @@ impl Drop for Sender {
     }
 }
 
-/// The calls of one request. Each try sends the calls whose callers are still there.
+/// A group of appends for one script call. Each retry skips dropped futures.
 struct Request<'a> {
     keys: &'a StreamKeys,
     settings: &'a Settings,
@@ -261,15 +262,16 @@ impl Request<'_> {
         self.calls.iter().all(Waiting::gone)
     }
 
-    /// Returns the places of the calls whose callers are still there.
+    /// Returns the indices of appends whose futures are still pending.
     fn open(&self) -> Vec<usize> {
         let open = self.calls.iter().enumerate();
         let open = open.filter(|(_, call)| !call.gone());
         open.map(|(at, _)| at).collect()
     }
 
-    /// Returns the places of the open calls and their script with the number of a new try, or none
-    /// when no call is open. Call it right before the hand-off, so a call dropped before stays out.
+    /// Builds the script call with a new request number, and returns it with the indices of its
+    /// appends. Returns `None` if all callers dropped their futures. Call it immediately before the
+    /// request is sent, so that it leaves out the dropped appends.
     fn script(&self, outbox: Outbox) -> Option<(Vec<usize>, ScriptCall)> {
         let at = self.open();
         if at.is_empty() {
@@ -305,18 +307,16 @@ enum Outbox {
     Sent,
 }
 
-/// Why a try of a request failed, so that a later try may pass.
+/// A retryable failure of an append request.
 #[derive(Clone, Copy, PartialEq)]
 enum Failure {
-    /// Redis refused the try for a later try of another Store with this id, and the count of this
-    /// Store passed its number.
+    /// Redis reported a higher request number for this Store id. The Store updated its counter.
     Late,
-    /// Redis or the network failed the try.
+    /// A Redis or network failure.
     Outage,
 }
 
-/// The pauses between the tries of one request, the failure of the last try, and whether the next
-/// one has the outbox.
+/// Retry delay and most recent failure for one request, and whether the next one has the outbox.
 struct Pauses {
     next: Duration,
     last: Option<Failure>,
@@ -334,8 +334,8 @@ impl Default for Pauses {
 }
 
 impl Pauses {
-    /// Takes the error of a try. Returns the pause before the next try, none for a try that goes
-    /// immediately, or the error that ends the request.
+    /// Returns the delay before the next retry, or `None` for an immediate retry. Returns the error
+    /// if it ends the request.
     fn after(
         &mut self,
         error: RedisStoreError,
@@ -354,7 +354,7 @@ impl Pauses {
             _ => None,
         };
         let failure = match newest {
-            // Another Store with this id went further, as one from a restored snapshot does.
+            // A Store restored from a snapshot can have a lower counter than Redis.
             Some(newest) => {
                 tries.pass(newest);
                 Failure::Late
@@ -367,8 +367,8 @@ impl Pauses {
             },
         };
         let last = self.last.replace(failure);
-        // The next try of a late one is expected to pass. A second refusal in a row means a live
-        // Store with this id, so the sender pauses as through an outage.
+        // Retry immediately after correcting the counter. Repeated rejections can indicate two
+        // active Stores with the same id, so delay further retries.
         if failure == Failure::Late && last != Some(Failure::Late) {
             return Ok(None);
         }
@@ -378,15 +378,15 @@ impl Pauses {
     }
 }
 
-/// What one try of a request did.
+/// The outcome of sending an append request.
 enum Tried<T> {
-    /// No caller was left for the try, so the Store sent nothing.
+    /// All callers dropped their futures before the Store sent the request.
     Unsent,
-    /// Redis answered the script of the calls at these places.
+    /// Indices of the appends sent to Redis and the script result.
     Answered(Vec<usize>, T),
 }
 
-/// The append script and the `WAIT` after it, on a connection of the pool.
+/// A call of the append script, followed by `WAIT` on the same pooled connection.
 struct AppendAndWait<'a, 'b> {
     request: &'a Request<'b>,
     outbox: Outbox,
@@ -397,7 +397,7 @@ impl PooledCall<Shared> for AppendAndWait<'_, '_> {
     type Answer = Tried<(Value, usize)>;
     const KIND: CallKind = CallKind::Write;
 
-    // A free connection can take a while, so the script leaves out the calls dropped meanwhile.
+    // Build the request after acquiring the connection to skip futures dropped while waiting.
     async fn run(&self, conn: &mut Shared) -> RedisResult<Self::Answer> {
         let Some((at, call)) = self.request.script(self.outbox) else {
             return Ok(Tried::Unsent);
@@ -408,11 +408,11 @@ impl PooledCall<Shared> for AppendAndWait<'_, '_> {
 }
 
 impl Sender {
-    /// Writes the calls of a request and answers each. Through an outage it tries again with the
-    /// calls whose callers are still there, and their request keys.
+    /// Sends the appends and returns a result to each caller. During an outage, retries pending
+    /// appends with their original request keys.
     async fn deliver(&self, keys: &StreamKeys, calls: Vec<Waiting>) {
-        // Only the first request has more than one call, so the calls it splits into keep their
-        // order.
+        // Only the initial request can split into individual calls, so adding them at the end keeps
+        // the call order.
         let mut requests = VecDeque::from([calls]);
         while let Some(calls) = requests.pop_front() {
             let request = Request {
@@ -423,8 +423,8 @@ impl Sender {
             };
             let mut pauses = Pauses::default();
             let written = loop {
-                // No caller is left, so end the request now. The next one then frees the queued
-                // calls whose callers left, even while Redis is down.
+                // Stop retrying when all callers leave so the sender can discard cancelled appends
+                // in the queue even during an outage.
                 if request.gone() {
                     break Ok(Tried::Unsent);
                 }
@@ -453,11 +453,11 @@ impl Sender {
                             Appended::Written(last) => Ok(last),
                             Appended::Refused(error) => Err(RedisStoreError::from(error).into()),
                         };
-                        // The caller may drop its future after the request went out.
+                        // The caller can drop the future while Redis processes the request.
                         let _ = call.answer.send(answer);
                     }
                 }
-                // Each call goes alone, so a call that the script can't run fails no other.
+                // Retry individually to isolate a script error to the failing append.
                 Err(_) if calls.len() > 1 => {
                     requests.extend(calls.into_iter().map(|call| vec![call]));
                 }
@@ -472,7 +472,7 @@ impl Sender {
 }
 
 impl Link {
-    /// Runs the append script once for the calls that a request sends.
+    /// Runs the append script once for the pending appends in a request.
     async fn append(
         &self,
         request: &Request<'_>,

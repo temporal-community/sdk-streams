@@ -232,9 +232,9 @@ impl FromRedisValue for Buckets {
 pub struct WaitForReplicas {
     /// The number of replicas that must have a write before its call succeeds.
     pub replicas: NonZeroUsize,
-    /// How long a write waits for them, at least 1 ms and more than 100 ms below the
-    /// `response_timeout` of the Store. Redis ends a wait at its next timer tick, which can be
-    /// 100 ms after this time.
+    /// How long a write waits for them, at least 1 ms. The `response_timeout` of the Store must be
+    /// more than 100 ms above it, since Redis ends a wait at its next timer tick, up to 100 ms
+    /// late.
     pub timeout: Duration,
 }
 
@@ -253,7 +253,7 @@ const DEFAULT_RESEND_WINDOW: NonZeroUsize = match NonZeroUsize::new(16) {
     None => panic!("the default is above zero"),
 };
 
-// Redis ends a `WAIT` at its next timer tick, so up to this much after its timeout.
+// The longest time between the timeout of a `WAIT` and the Redis timer tick that ends it.
 const WAIT_TICK: Duration = Duration::from_millis(100);
 
 const DEFAULT_BLOCKING_CONNECTIONS: NonZeroUsize = match NonZeroUsize::new(256) {
@@ -282,18 +282,19 @@ pub struct RedisStoreOptions {
     /// default and at least 1 ms. The Stream then expires. A Stream keeps the Retention of the
     /// Store that created it.
     pub retention: Duration,
-    /// Whether the Store fences. It doesn't by default. Give each Store that appends to a Stream
-    /// the same setting, or an append of an earlier Workflow Task attempt can be written twice.
+    /// Whether to reject writes from older Producer attempts. Defaults to off. Use the same
+    /// setting on every Store writing to a Stream to avoid duplicating Records from older Workflow
+    /// Task attempts.
     pub fence: Fence,
-    /// How many of its newest batches on each Stream this Store remembers by their request ids, 16
-    /// by default. An append with a remembered request id writes nothing. A request to Redis has at
-    /// most this many appends.
+    /// How many recent batches of each Stream this Store remembers by request id. Defaults to 16.
+    /// An append with a remembered request id returns the original offset and writes no Records. A
+    /// request to Redis has at most this many appends.
     pub resend_window: NonZeroUsize,
     /// How long a call waits for Redis to respond, 5 seconds by default and more than zero.
     pub response_timeout: Duration,
     /// Replicas required before a create or append succeeds. Defaults to `None`.
-    /// After a timeout, a create returns `STORE_UNAVAILABLE`, and its caller can retry it with the
-    /// same request id. An append waits, and the Store sends it again itself.
+    /// On timeout, a create returns `STORE_UNAVAILABLE`. Retry it with the same request id. The
+    /// Store retries appends automatically.
     pub wait: Option<WaitForReplicas>,
     /// Maximum blocking connections, 256 by default. Reads have one pool per node.
     /// Writes that use `WAIT` have a separate pool. Extra reads poll once per second.
@@ -387,7 +388,7 @@ impl TryFrom<RedisStoreOptions> for Settings {
         }
         // `WAIT` with a timeout of zero waits with no end.
         let wait = options.wait.map(|wait| {
-            // A write would then time out before its answer, so the Store sends it again forever.
+            // If the connection times out before `WAIT` replies, the Store can retry indefinitely.
             if wait.timeout.saturating_add(WAIT_TICK) >= options.response_timeout {
                 return Err(RedisStoreError::Invalid(
                     "The timeout of wait must be more than 100 ms below response_timeout"

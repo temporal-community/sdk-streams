@@ -172,7 +172,8 @@ async fn a_user_with_the_documented_access_runs_its_role() {
         .unwrap();
     assert!(!exists);
 
-    // The write of a user without `+wait` stands, so the caller must learn which command failed.
+    // Redis commits the write and then rejects `WAIT`, so the error must identify the missing
+    // `+wait` permission.
     user(&mut admin, "no-wait", WRITES, &[&writes]).await;
     let no_wait = store("no-wait", Some(WaitForReplicas::new(NonZeroUsize::MIN)));
     let error = no_wait.create_no_id(&create("w")).await.unwrap_err();
@@ -237,17 +238,18 @@ async fn a_user_with_the_documented_access_runs_its_role_on_a_cluster() {
     migration.finish().await;
 }
 
-// The sender of the Stream runs at the first await, so the calls before it go in one request.
+// The runtime has one thread, so the sender starts at the first await and batches all the appends
+// that are queued before it.
 #[tokio::test]
 #[ignore = "needs Redis"]
 async fn a_call_dropped_while_its_user_lacks_a_command_on_one_key_is_not_written() {
     let redis = Redis::start(&[]);
     let proxy = Proxy::start(redis.port).await;
     let mut admin = redis.admin().await;
-    // This Store loads the script, so each try below is one script call.
+    // Preload the script to avoid counting a `NOSCRIPT` retry.
     let loads = store(RedisServers::Standalone(redis.url().parse().unwrap()), None);
-    // The commands that an append runs on the meta key, the log, the Producers, the newest try of
-    // the Store, its window and the outbox. It runs `TIME` and `PUBLISH` too.
+    // The commands that an append runs on each key, in this order: metadata, log, Producers,
+    // request number, window and outbox. The script also runs `TIME` and `PUBLISH`.
     let runs: [&[&str]; 6] = [
         &["+hmget", "+hset", "+hdel", "+pexpireat"],
         &["+xrange", "+xadd", "+pexpireat"],

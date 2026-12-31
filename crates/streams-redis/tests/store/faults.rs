@@ -103,7 +103,8 @@ async fn an_append_to_a_stream_with_a_broken_retention_writes_nothing() {
     }
 }
 
-// The count of tries belongs to the Store. A bad try key must not move it, or every Stream fails.
+// A corrupt counter on one Stream must not advance the shared Store counter and break appends on
+// other Streams.
 #[tokio::test]
 #[ignore = "needs Redis"]
 async fn a_bad_try_key_fails_only_the_appends_to_its_stream() {
@@ -119,7 +120,7 @@ async fn a_bad_try_key_fails_only_the_appends_to_its_stream() {
         "0x1000000",
         "abc",
     ];
-    // The Store counts on from a number it takes, so this one comes last.
+    // Run this case last because the Store keeps the higher counter for subsequent requests.
     let taken = "4503599627370495";
     for (at, key) in broken.into_iter().chain([taken]).enumerate() {
         let stream_id = format!("bad{at}");
@@ -136,7 +137,8 @@ async fn a_bad_try_key_fails_only_the_appends_to_its_stream() {
         change.arg(&tries).arg("n").arg(key);
         let _: i64 = change.query_async(&mut admin).await.unwrap();
         let before = snapshot(&mut admin, "temporal-streams", &stream_id).await;
-        // A number that Rust can't read would make the Store retry it as an outage.
+        // If Rust can't parse the number, the Store can mistake a corrupt counter for an outage
+        // and retry indefinitely.
         let next = append(&stream_id, &[b"y"]);
         let appended = store.append_no_id(&next);
         let appended = tokio::time::timeout(Duration::from_secs(10), appended).await;
@@ -161,7 +163,8 @@ async fn a_bad_try_key_fails_only_the_appends_to_its_stream() {
     }
 }
 
-// Any client can call the script with its own try number, and Lua compares doubles.
+// Check the numeric bounds of the script directly, because other Redis clients can supply request
+// numbers that Lua rounds.
 #[tokio::test]
 #[ignore = "needs Redis"]
 async fn a_try_number_that_a_double_cannot_hold_writes_nothing() {
@@ -172,8 +175,8 @@ async fn a_try_number_that_a_double_cannot_hold_writes_nothing() {
     store.append_no_id(&append("s", &[b"x"])).await.unwrap();
     let call = redis::parse_redis_value(&proxy.last_script()).unwrap();
     let mut args: Vec<Vec<u8>> = redis::from_redis_value(call).unwrap();
-    // `EVALSHA`, the digest and the count of the keys come first, then the keys and `ARGV`. So
-    // `args[3 + keys + 2]` is `ARGV[3]`, the try number.
+    // `EVALSHA`, the digest and the key count precede the keys and `ARGV`. The request number is
+    // `ARGV[3]` at `args[3 + keys + 2]`.
     let keys: usize = String::from_utf8_lossy(&args[2]).parse().unwrap();
     args[3 + keys + 2] = b"9007199254740992".to_vec();
     let mut call = redis::cmd("EVALSHA");
@@ -237,7 +240,7 @@ async fn a_retry_after_a_lost_reply_writes_nothing() {
     let created = after_outage(|| store.create_stream(&request, request_id)).await;
     assert_eq!(created, Ok(MADE));
 
-    // The Store tries an append again itself, with the same request key.
+    // The Store retries with the original request key.
     let tries = proxy.scripts();
     proxy.lose_next_reply();
     let appended = store.append_no_id(&append("s", &[b"a", b"b"])).await;

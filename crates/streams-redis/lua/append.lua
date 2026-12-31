@@ -1,49 +1,51 @@
--- Appends the batches of the calls of one request, in the order of the calls. Each call has one
--- batch of one Producer.
+-- Appends the batches of one request in call order. Each call of `append_records` has one batch of
+-- one Producer.
 --
--- KEYS: the meta key, the log, the Producers, the newest try of the Store, the window of the Store.
+-- KEYS: the meta key, the log, the Producers, the request number of the Store, the window of the
+-- Store.
 -- A try after a `WATCHED` error also has the outbox of the bucket.
 -- ARGV:
 -- 1. `1` when the Store fences
--- 2. The number of batches that the window of the Store holds
--- 3. The number of this try, which is above the number of each earlier try of the Store
+-- 2. The maximum number of batches in the window of the Store
+-- 3. The request number. The Store increases it for each request, retries included.
 -- Then for each call:
 -- 1. The field of the Producer
 -- 2. The attempt key of the batch (28 bytes)
 -- 3. The request key of the batch (16 bytes)
--- 4. The `sequence` of the batch. For a Workflow Producer it's the position of the first Record
---    among the Records that the Workflow Task attempt appends to the Stream, from 1. It's 0 for
---    any other Producer.
+-- 4. The `sequence` of the batch. For a Workflow Producer, it's the position of the first Record
+--    among those that the Workflow Task attempt appends to the Stream, from 1. Other Producers
+--    use 0.
 -- 5. The encoded Producer
 -- 6. The number of Records, 1 or more
 -- 7. The encoded body of each Record, one argument each
 --
--- Returns one answer for each call, in the order of the calls. It's the `<ms>` and the `<seq>` of
--- the last Record of the batch, or the refusal of that call alone. It's nil for a batch that the
--- Stream has and whose ids the Store no longer knows. If the Stream has watches and the try has no
--- outbox, the script writes no Record and returns the error `WATCHED`.
+-- Returns one result per call, in call order. It's the `<ms>` and the `<seq>` of the last Record,
+-- or `nil` if the batch already exists and its offset is unknown. A rejected call has its error as
+-- the result, and the script goes on with the next call. If the Stream has watches and the try has
+-- no outbox, the script writes no Record and returns the error `WATCHED`.
 local meta, log, producers, tries, window = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
 local outbox = KEYS[6]
 local prefix, tag, bucket, stream_id = string.match(meta, '^(.-):({.-/(%d+)}):(.*):meta$')
 local fence, window_size, try = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3])
--- A batch in the window is its request key and the two numbers of its answer, 8 bytes each.
+-- Each window entry stores a 16-byte request key followed by two 8-byte offset components.
 local REQUEST, BATCH = 16, 32
--- The bytes of one attempt in the state of a Workflow Producer. They are the attempt key, the first
--- and the last position that the Store wrote, and the offset of the Record at the last position.
+-- The size of one attempt in the state of a Workflow Producer. It has the attempt key, the first
+-- and the last written position, and the `<ms>` and the `<seq>` of the Record at the last position.
 local WRITTEN = ATTEMPT + 32
 -- The length of a notifier id.
 local NOTIFIER = 32
--- TCP gives up on a held try long before an hour. A try that lands later than that could break
--- the order.
+-- Keep the request number longer than the usual TCP retransmission timeout. A request that is
+-- delayed past the expiry can write out of order.
 local TRY_KEPT = 60 * 60 * 1000
 
--- A try that lands after a later try of its Store writes nothing, so a call that the Store
--- dropped can't come after a later call. The reply has the newest number, for a Store to pass it.
+-- Reject a delayed request if Redis already processed a higher number from this Store. Return the
+-- stored number so the Store can advance its counter.
 local now = now_ms()
 local newest = redis.call('HGET', tries, 'n') or '0'
 local stored = string.match(newest, '^%d+$') and tonumber(newest)
--- Lua numbers are exact below 2^53. A Store takes a newer number only below 2^52, so its next 2^52
--- tries stay exact, and a bad key fails only the appends to its Stream.
+-- Lua numbers are exact below `2^53`. A Store advances its counter only to a number below `2^52`.
+-- So it has room for `2^52` more requests, and a corrupt counter fails only the appends to its
+-- Stream.
 if not (stored and try < 2 ^ 53) or (try < stored and stored >= 2 ^ 52) then
   return refuse('STORE_CORRUPT', 'Invalid try number')
 end
@@ -51,12 +53,13 @@ if try < stored then
   local late = ' is a later try of this Store that reached Redis first'
   return redis.error_reply('LATE_TRY ' .. newest .. late)
 end
--- Written first, so Redis refuses `OOM` or `READONLY` with nothing written. A `WAIT` after a
--- resend then covers the batch that an earlier try wrote.
+-- Write the number first so `OOM` or `READONLY` leaves the Stream unchanged. Even a duplicate
+-- request needs a write for `WAIT` to confirm replication on this connection.
 redis.call('HSET', tries, 'n', ARGV[3])
 redis.call('PEXPIREAT', tries, now + TRY_KEPT)
 
--- Reads every call first, so that a refusal of the whole Stream answers each of them.
+-- Parse all the calls before checking the Stream, so that a Stream error returns one result per
+-- call.
 local calls = {}
 local arg = 4
 while arg <= #ARGV do
@@ -92,11 +95,12 @@ if not retention or retention < 1 or retention > 2^52 or retention ~= math.floor
   return each(refuse('STORE_CORRUPT', 'Invalid Stream retention'))
 end
 local expires = now + retention
--- A refused command keeps the writes before it, so check the commands that run after the first
--- `XADD` here.
-local keys = {log, producers, window}
+-- Redis doesn't roll back a script that fails, so check the permissions for the commands after the
+-- first `XADD` before writing any Records.
+local keys = {log, producers}
 require_write('HSET', producers, 'f', '')
 require_write('SET', window, '')
+require_write('PEXPIREAT', window, expires)
 check_expiry(meta, keys, expires)
 local function channel(notifier)
   return prefix .. ':due:' .. notifier
@@ -127,10 +131,11 @@ local function mark()
   stream.watched = nil
 end
 
--- Returns the answer of one call. A write moves `stream.newest`, so the next call writes after it.
+-- Returns the result for one append. Each write advances `stream.newest` for the next append.
 local function append(call)
   local attempt, request, sequence = call.attempt, call.request, call.sequence
-  -- The window comes before the fence, so a retry gets its answer after a later attempt wrote.
+  -- Check the window before fencing so a retry can recover its offset even after a newer attempt
+  -- writes.
   for at = 1, #batches, BATCH do
     if string.sub(batches, at, at + REQUEST - 1) == request then
       local batch_ms, batch_seq = struct.unpack('>I8I8', batches, at + REQUEST)
@@ -156,7 +161,7 @@ local function append(call)
         elseif last == highest then
           return {ms, seq}
         elseif last < highest then
-          -- Redis sends `false` as a nil. A Lua nil would end the list of the answers here.
+          -- Redis encodes `false` as `nil`. A Lua `nil` would truncate the list of results.
           return false
         end
         -- A replay can send written Records and new ones in one call, so skip the written ones.
@@ -187,7 +192,7 @@ local function append(call)
   local offsets = struct.pack('>I8I8', ms, last_seq)
   if sequence > 0 then
     local written = attempt .. struct.pack('>I8I8', first, last) .. offsets
-    -- A Store that fences refuses the older attempts, so it needs the values of this one only.
+    -- Fencing rejects older attempts, so only the newest attempt needs position data.
     if fence == '1' then
       others = ''
     end
@@ -216,11 +221,14 @@ local function append(call)
   redis.call('SET', window, batches)
   -- A resend writes no batch, so only this path starts the Retention again.
   expire_at(meta, keys, expires)
+  -- An outage of this Store can last longer than a short retention, while another Store keeps the
+  -- Stream from expiring. The retry after the outage still has to find its batch.
+  redis.call('PEXPIREAT', window, math.max(expires, now + TRY_KEPT))
   return {ms, seq}
 end
 
--- An error of Redis ends the script, and the calls before it stay written. The Store sends the
--- request again, and their resends find their answers.
+-- Redis keeps successful writes when a script fails. A retry can recover their offsets from the
+-- window.
 local answers = {}
 for at, call in ipairs(calls) do
   answers[at] = append(call)

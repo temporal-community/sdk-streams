@@ -41,7 +41,7 @@ from temporalio_streams_redis import RedisStreamStore
 CONTEXT = StreamStoreCallContext()
 
 # The calls of one seed. All the Producers share them, so more Producers need more
-# calls for each of them to append as often.
+# calls to exercise repeated appends from the same attempt.
 STEPS = 200
 STREAMS = ("a", "b")
 
@@ -175,7 +175,7 @@ class Calls:
     """The generator of the calls of one seed."""
 
     rng: random.Random
-    # The Producers of each kind that appended to a Stream, the newest last.
+    # Producers by Stream and kind, most recent last.
     producers: dict[tuple[str, str | None], list[Producer]] = field(
         default_factory=dict
     )
@@ -211,18 +211,18 @@ class Calls:
         batch = AppendRecordsRequest(stream_id=stream_id, producer=producer(rng))
         kind = batch.producer.WhichOneof("kind")
         earlier = self.producers.setdefault((stream_id, kind), [])
-        # An attempt needs several appends to reach each case of the `sequence` rule, so a recent
-        # Producer often appends again.
+        # Reuse a recent Producer often, so that an attempt appends several times and
+        # reaches each case of the `sequence` rule.
         if earlier and rng.random() < 0.6:
             batch.producer.CopyFrom(rng.choice(earlier[-5:]))
         earlier.append(batch.producer)
         if kind == "workflow":
-            # With few values, an attempt often sends its next append, a repeat, or an append
-            # that is out of sequence.
+            # A small range produces consecutive positions, duplicates and gaps.
             batch.sequence = rng.randrange(1, 5)
         # Only the Redis Store remembers a request id, so each append has a new one.
         request_id = rng.choice(["", f"r{rng.getrandbits(64)}"])
-        # A repeat has other Records than the first append, since a Store compares none.
+        # A repeated position can have a different body, because neither Store compares
+        # the Records.
         for _ in range(1 + rng.randrange(3)):
             batch.records.add(body=Payload(data=rng.randbytes(rng.randrange(20))))
         return batch, request_id

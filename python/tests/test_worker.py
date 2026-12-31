@@ -85,10 +85,12 @@ async def test_a_workflow_writes_through_core_to_redis(redis: Redis):
         stream = env.client.get_stream(StreamRef[str](id="events"))
         records: list[StreamRecord[str]] = []
         async with asyncio.timeout(30):
-            async for page in stream.read_pages():
-                records.extend(page.records)
+            async for record in stream.read():
+                records.append(record)
                 if len(records) >= RECORDS:
                     break
+        # The loop stops at `RECORDS`, so check that the Stream has no Record after them.
+        assert records[-1].offset == (await stream.describe()).last_offset
         # Workflow code cannot select its attempt, so Core must attach it.
         run = handle.result_run_id
         # Each Workflow Task that writes is a separate Producer. The first task has
@@ -104,7 +106,7 @@ async def test_a_workflow_writes_through_core_to_redis(redis: Redis):
             ("workflow 3", by_later_task),
         ]
 
-        # A replay takes the flush answers from History, so even an empty Store works.
+        # Replay uses flush results from History and should succeed with an empty Store.
         history = await handle.fetch_history()
         empty = RedisStreamStore(redis.url, key_prefix=f"test-{uuid.uuid4()}")
         for replay_config in (config, StreamConfig([empty])):

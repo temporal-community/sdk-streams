@@ -174,8 +174,8 @@ async fn a_cluster_resend_of_one_call_writes_once() {
         .map(|record| record.body.clone().unwrap().data);
     assert_eq!(bodies.collect::<Vec<_>>(), [b"a", b"b"]);
     assert_eq!(all.records.last().unwrap().offset, appended.last_offset);
-    // The key of the newest try sits in the slot of the Stream, so one script reaches both, and
-    // it expires an hour after the last try.
+    // The request number key must share the slot of the Stream for the script to run. It expires an
+    // hour after the last request.
     let [meta, ..] = keys(PREFIX, "s");
     let slot = slot_of(&cluster.nodes[0], &meta).await;
     let node = cluster.node_of(slot);
@@ -284,9 +284,9 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     let migration = Migration::start(&cluster, &meta).await;
     let (source, target) = (migration.source, migration.target);
 
-    // Redis refuses to run an append that makes a key, and nothing of it is written. That's the
-    // first append of a Stream, and the first append of a Store to a Stream with Records. The
-    // Store tries such an append again until the slot is on one node.
+    // During a migration, Redis rejects a script when only some of its keys exist, and writes
+    // nothing. Check the retries of the first append to a Stream, and of the first append of a
+    // Store to a Stream with Records.
     let first_of_stream = append(&fresh, &[b"x"]);
     let first_of_store = append("s", &[b"n"]);
     let unchanged = async || {
@@ -302,8 +302,8 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     cluster.until_scripts(tries + 2).await;
     assert_eq!(unchanged().await, before);
 
-    // The source still has every key of the Stream, so it serves it. An append of a new Producer
-    // makes no key.
+    // The source node still has every key, so it serves the Stream. A new Producer only adds a hash
+    // field.
     store.append_no_id(&append("s", &[b"b"])).await.unwrap();
     let new_producer = workflow_append(1, 1, b"w");
     store.append_no_id(&new_producer).await.unwrap();
@@ -314,8 +314,8 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     migration
         .move_keys(&[&meta, &log, &producers, &tries[0], &window[0], &fresh_meta])
         .await;
-    // The target has every key, and the source redirects each call to it. The Stream doesn't wait
-    // for the append of another Stream.
+    // Once the target has every key, the source redirects calls there. A blocked append on another
+    // Stream must not delay this one.
     let third = store.append_no_id(&append("s", &[b"c"])).await.unwrap();
     let all = store.read_records(&read("s", &[])).await.unwrap();
     assert_eq!(all.records.len(), 4);
