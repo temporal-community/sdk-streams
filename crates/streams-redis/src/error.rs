@@ -10,24 +10,24 @@ pub enum RedisStoreError {
     /// An option or a request has a value that the Store can't use.
     #[error("{0}")]
     Invalid(String),
-    /// The option `buckets` differs from the count that Redis has for the key prefix, so the Store
-    /// would look for each Stream in another bucket.
+    /// The configured `buckets` value differs from the count recorded for this key prefix, so the
+    /// Store could look for a Stream in the wrong bucket.
     #[error(
         "Redis has {recorded} buckets at {key}, and the option buckets is {option}. Each Store \
          of a key prefix needs the count that the first one recorded"
     )]
     BucketsDiffer {
-        /// The key of the count.
+        /// Redis key that stores the bucket count.
         key: String,
-        /// The count that the first Store of the key prefix recorded in Redis.
+        /// Bucket count recorded in Redis.
         recorded: Buckets,
-        /// The count of the options.
+        /// Bucket count configured for this Store.
         option: Buckets,
     },
-    /// The key of the count of buckets holds no count that the Store can use.
+    /// The stored bucket count is invalid or the Redis key has the wrong type.
     #[error("The count of buckets at {key} is unreadable: {detail}")]
     BucketsUnreadable {
-        /// The key of the count.
+        /// Redis key that stores the bucket count.
         key: String,
         /// What is wrong with its value.
         detail: String,
@@ -65,8 +65,8 @@ impl<R: WireReason> From<RedisStoreError> for StreamError<R> {
         let error = match error {
             RedisStoreError::Invalid(message) => return Self::invalid_argument(message),
             RedisStoreError::Unavailable(message) => return Self::store_unavailable(message),
-            // The count of buckets is part of the setup, and one `SET` by an operator repairs the
-            // whole prefix.
+            // Both are setup failures that an operator can repair, with a `SET` of the original
+            // count or a restart of the Store with the recorded count.
             RedisStoreError::BucketsDiffer { .. } | RedisStoreError::BucketsUnreadable { .. } => {
                 return Self::store_unavailable(error.to_string());
             }

@@ -104,7 +104,7 @@ struct Known {
     writers: HashMap<WriterId, Writer>,
     /// Recent request ids and results by Store, newest first.
     windows: [VecDeque<(String, AppendRecordsResponse)>; 2],
-    /// The notifiers with a watch that no written Record followed yet.
+    /// Notifiers waiting for the next Record.
     watched: Vec<&'static str>,
     /// The notifiers that find the Stream in the outbox of its bucket.
     due: BTreeSet<&'static str>,
@@ -129,7 +129,7 @@ enum Call {
     /// Leaves the newest Record of the Stream an hour ahead of the clock of Redis, as a clock
     /// that stepped back does.
     StepClockBack(String),
-    /// Leaves watches of these notifiers on the Stream, after they took it out of the outbox.
+    /// Removes the Stream from the outbox for these notifiers, and leaves their watches on it.
     Watch(String, Vec<&'static str>),
 }
 
@@ -635,8 +635,8 @@ impl<C: ConnectionLike> Run<C> {
         known.due.extend(known.watched.drain(..));
     }
 
-    /// Compares the watches of each Stream and the outboxes with the ones that the test knows. A
-    /// notifier that is in neither of them would miss the next Record.
+    /// Checks the Redis watch and outbox entries against the test model. If a notifier disappears
+    /// from both, it can miss the next Record.
     async fn check_watches(&mut self, context: &str) {
         for stream_id in STREAMS {
             let known = &self.known[stream_id];

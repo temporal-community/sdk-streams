@@ -70,7 +70,7 @@ fn each_script_calls_the_commands_that_the_docs_list() {
     ];
     // The Store sends these itself, to run a script and to load one that Redis lacks.
     let sent = |command: &String| command.starts_with("+evalsha") || command == "+script|load";
-    // It also sends one command itself to check the count of buckets.
+    // The Store also checks the bucket count with one command outside the scripts.
     for (role, scripts, count) in [
         (PRODUCER, &writes[..], "+set"),
         (READER, &reads[..], "+get"),
@@ -84,12 +84,13 @@ fn each_script_calls_the_commands_that_the_docs_list() {
     }
 }
 
-/// What a user of each role may use. It's all keys of the prefix, and for a Producer its channels.
+/// How the ACL patterns of each role start. A Producer has the keys and the channels of the prefix.
+/// A Reader can only read the keys.
 const WRITES: &[&str] = &["~", "&"];
 const READS: &[&str] = &["%R~"];
 
-/// Makes a Redis user with the password `pw`, the patterns of a role and the commands of the given
-/// rules.
+/// Creates a Redis user with the password `pw`, the access `patterns` of a role and the commands in
+/// `rules`.
 async fn user(
     admin: &mut impl ConnectionLike,
     name: &str,

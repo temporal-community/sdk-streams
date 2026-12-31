@@ -261,7 +261,7 @@ impl NoRequestId for StreamRuntime {
     }
 }
 
-/// Returns the bucket of a Stream with the default count of buckets, as `docs/redis.md` gives it.
+/// Returns the bucket of a Stream for the default 64 buckets, by the formula in `docs/redis.md`.
 pub(crate) fn bucket(stream_id: &str) -> u64 {
     let digest = Sha256::digest(stream_id.as_bytes());
     u64::from_be_bytes(digest[..8].try_into().unwrap()) % 64
@@ -283,7 +283,8 @@ pub(crate) const NOTIFIERS: [&str; 2] = [
     "fedcba9876543210fedcba9876543210",
 ];
 
-/// Writes the notifiers that have watches on a Stream, as a read that leaves a watch will do.
+/// Writes these notifiers into the `watched` field of a Stream. The Store doesn't register watches,
+/// so a test does it.
 pub(crate) async fn watch(
     admin: &mut impl ConnectionLike,
     prefix: &str,
@@ -296,7 +297,7 @@ pub(crate) async fn watch(
     let _: i64 = watched.query_async(admin).await.unwrap();
 }
 
-/// Returns the outbox of the bucket of a Stream, as `docs/redis.md` gives it.
+/// Returns the outbox key for the bucket of a Stream, in the layout of `docs/redis.md`.
 pub(crate) fn outbox(prefix: &str, stream_id: &str) -> String {
     format!("{prefix}:{{{prefix}/{}}}:outbox", bucket(stream_id))
 }
@@ -675,7 +676,7 @@ pub(crate) async fn send_raw(port: u16, command: &[u8]) -> redis::Value {
     }
 }
 
-/// The header of a command, which a relay counts in what a client sends.
+/// A Redis command header that the proxy counts across socket reads.
 struct Header {
     bytes: &'static [u8],
     tail: Vec<u8>,

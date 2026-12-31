@@ -3,7 +3,7 @@
 --
 -- KEYS: the meta key, the log, the Producers, the request number of the Store, the window of the
 -- Store.
--- A try after a `WATCHED` error also has the outbox of the bucket.
+-- On a retry after `WATCHED`, `KEYS[6]` is the bucket outbox.
 -- ARGV:
 -- 1. `1` when the Store fences
 -- 2. The maximum number of batches in the window of the Store
@@ -21,8 +21,8 @@
 --
 -- Returns one result per call, in call order. It's the `<ms>` and the `<seq>` of the last Record,
 -- or `nil` if the batch already exists and its offset is unknown. A rejected call has its error as
--- the result, and the script goes on with the next call. If the Stream has watches and the try has
--- no outbox, the script writes no Record and returns the error `WATCHED`.
+-- the result, and the script goes on with the next call. If the Stream has watches and `KEYS` has
+-- no outbox, the script returns the error `WATCHED` and writes no Record.
 local meta, log, producers, tries, window = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
 local outbox = KEYS[6]
 local prefix, tag, bucket, stream_id = string.match(meta, '^(.-):({.-/(%d+)}):(.*):meta$')
@@ -105,19 +105,19 @@ check_expiry(meta, keys, expires)
 local function channel(notifier)
   return prefix .. ':due:' .. notifier
 end
--- Checked also for a Stream with no watch, so a missing right shows at the first append and not
--- when the first Workflow run waits for a Record.
+-- Check these permissions even without watches. A missing one then shows at the first append,
+-- before any Workflow run waits for a Record.
 require_write('HDEL', meta, 'watched')
 require_write('ZADD', prefix .. ':' .. tag .. ':outbox', 0, '')
 require_write('PUBLISH', channel(''), bucket)
--- While a slot migrates, Redis refuses a script with a key that doesn't exist, and the outbox often
--- doesn't. So only an append to a Stream with watches asks for it.
+-- The outbox often doesn't exist, and Redis refuses a script with a missing key while its slot
+-- migrates. So the Store passes the outbox only for a Stream with watches.
 if stream.watched and not outbox then
   return redis.error_reply('WATCHED The Stream has watches, so the append needs the outbox')
 end
 local batches = redis.call('GET', window) or ''
 
--- Puts the Stream into the outbox for each notifier that has a watch on it, and tells each one.
+-- Adds the Stream to the outbox and publishes the bucket number, for each notifier with a watch.
 local function mark()
   if not stream.watched then
     return
@@ -201,8 +201,8 @@ local function append(call)
     state = attempt
   end
   local first_body = ARGV[first_record]
-  -- A mark after the Records can get lost. If Redis refuses it, the next try finds the Records in
-  -- the window and returns before the mark.
+  -- Update the outbox before writing Records. If the outbox update failed after a write, a retry
+  -- could find the batch in the window of the Store and skip the notification.
   mark()
   -- The first XADD can still reject a wrong-type log or a stale id. Do it before
   -- updating the metadata, including the mark of a previously lost log.

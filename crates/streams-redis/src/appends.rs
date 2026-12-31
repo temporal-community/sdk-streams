@@ -299,8 +299,9 @@ impl Request<'_> {
     }
 }
 
-/// Whether a try has the outbox of the bucket among its keys. Only an append to a Stream with
-/// watches needs it, and Redis can refuse a try with it while the slot of the bucket migrates.
+/// Whether a script call has the outbox of the bucket among its keys. Only an append to a Stream
+/// with watches needs it. While the slot of the bucket migrates, Redis refuses a call whose outbox
+/// doesn't exist.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Outbox {
     LeftOut,
@@ -316,7 +317,8 @@ enum Failure {
     Outage,
 }
 
-/// Retry delay and most recent failure for one request, and whether the next one has the outbox.
+/// Retry delay and most recent failure for one request, and whether the next retry has the outbox
+/// key.
 struct Pauses {
     next: Duration,
     last: Option<Failure>,
@@ -343,7 +345,7 @@ impl Pauses {
     ) -> Result<Option<Duration>, AppendError> {
         self.outbox = Outbox::LeftOut;
         let newest = match &error {
-            // Only a try without the outbox gets this error, so it can't repeat.
+            // The retry has the outbox key, so it can't get this error again and needs no delay.
             RedisStoreError::Redis(refused) if refused.code() == Some("WATCHED") => {
                 self.outbox = Outbox::Sent;
                 return Ok(None);
@@ -561,7 +563,8 @@ mod tests {
             (&[corrupt], &[refused]),
             (&[watched, outage], &[now, ms(100)]),
             (&[watched, outage, watched], &[now, ms(100), now]),
-            // Two Stores with one id don't spin on a Stream with watches either.
+            // A `WATCHED` between two `LATE_TRY` errors doesn't reset the backoff, so two Stores
+            // with one id don't spin.
             (&[late, watched, late, watched], &[now, now, ms(100), now]),
         ];
         for (replies, wanted) in cases {

@@ -1,5 +1,5 @@
-//! What the Store answers to a newer format, a lost reply, a server that isn't up yet, a wrong
-//! setup, and another count of buckets.
+//! Store responses to unsupported formats, lost replies, startup outages and configuration errors,
+//! including mismatched bucket counts.
 
 use crate::support::{
     MADE, NoRequestId, Proxy, Redis, append, base, create, describe, free_port, keys, read, reason,
@@ -371,7 +371,7 @@ async fn a_store_with_another_count_of_buckets_is_an_outage() {
     store.create_no_id(&create("s")).await.unwrap();
     let before = snapshot(&mut admin, "temporal-streams", "s").await;
 
-    // The create records no count over the first, and its answer is the first count.
+    // Each call must report both counts, and the create must leave the stored count unchanged.
     let messages = [
         outage(other.create_no_id(&create("t")).await.unwrap_err()),
         outage(other.read_records(&read("s", &[])).await.unwrap_err()),
@@ -381,7 +381,7 @@ async fn a_store_with_another_count_of_buckets_is_an_outage() {
         let named = message.contains(&format!("has 64 buckets at {COUNT_KEY}"));
         assert!(named && message.contains("is 32"), "{message}");
     }
-    // An append waits as through any outage, and each try sends the count again.
+    // The pending append checks the bucket count on every retry.
     let sets = proxy.sets();
     let request = append("s", &[b"b"]);
     let mut appended = Box::pin(other.append_records(&request, ""));
@@ -420,7 +420,7 @@ async fn an_unreadable_count_of_buckets_is_an_outage_until_an_operator_sets_it()
         (redis::Cmd::set(COUNT_KEY, "x"), "\"x\""),
         (redis::Cmd::hset(COUNT_KEY, "n", 64), "wrong kind of value"),
     ];
-    // The Store never keeps an unreadable count, so its calls read it each time.
+    // The Store must check again after reading an invalid count.
     let store = runtime(standalone(proxy.url()));
     for (value, held) in unreadable {
         let _: () = redis::Cmd::del(COUNT_KEY)
@@ -440,7 +440,7 @@ async fn an_unreadable_count_of_buckets_is_an_outage_until_an_operator_sets_it()
             );
         }
     }
-    // An append waits as through any outage, and one `SET` of the count lets it through.
+    // Restoring the original count lets the pending append finish.
     let sets = proxy.sets();
     let request = append("s", &[b"a"]);
     let appended = store.append_no_id(&request);

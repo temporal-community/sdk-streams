@@ -173,11 +173,13 @@ impl FromStr for KeyPrefix {
     }
 }
 
-/// The count of buckets that the Streams of a key prefix are in, from 1 to 1024. A bucket is one
-/// Redis Cluster hash tag, so the Streams of a bucket share a slot.
+/// Number of buckets per key prefix, from 1 to 1024. The Streams in a bucket share a Redis Cluster
+/// hash tag and slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Buckets(NonZeroU16);
 
+// Limits the blocking calls of a process that waits on every bucket, which needs one for each. A
+// later release can raise this maximum, but a lower one would shut out existing prefixes.
 const MAX_BUCKETS: u16 = 1024;
 
 const DEFAULT_BUCKETS: Buckets = match NonZeroU16::new(64) {
@@ -186,7 +188,7 @@ const DEFAULT_BUCKETS: Buckets = match NonZeroU16::new(64) {
 };
 
 impl Buckets {
-    /// Returns the count.
+    /// Returns the number of buckets per key prefix.
     pub fn get(self) -> NonZeroU16 {
         self.0
     }
@@ -270,13 +272,12 @@ pub struct RedisStoreOptions {
     /// The prefix of every key of the Store, `temporal-streams` by default. A key has no Temporal
     /// namespace, so a Stream id is unique in one Redis and key prefix.
     pub key_prefix: KeyPrefix,
-    /// The count of buckets that the Streams are in, 64 by default and 1024 at most. A bucket is
-    /// one Redis Cluster hash tag, so a higher count spreads the Streams over more shards. The
-    /// count is fixed for a key prefix. The first Store that creates or appends records it in
-    /// Redis. A Store with another count fails its creates, reads and describes with
-    /// `STORE_UNAVAILABLE`, and its appends wait.
-    /// A process that waits on every bucket needs a blocking call for each, and a later release
-    /// can raise the cap but not lower it.
+    /// Number of buckets per key prefix, from 1 to 1024. Defaults to 64. Each bucket has a distinct
+    /// Redis Cluster hash tag, so more buckets can spread the Streams over more shards.
+    ///
+    /// Every Store of a key prefix needs the same count. The first create or append records it in
+    /// Redis, and it can't change after that. A Store with a different count retries its appends
+    /// and returns `STORE_UNAVAILABLE` for create, read and describe.
     pub buckets: Buckets,
     /// How long a Stream stays after its create or the last append that wrote a batch, 7 days by
     /// default and at least 1 ms. The Stream then expires. A Stream keeps the Retention of the
@@ -445,7 +446,7 @@ mod tests {
             let buckets = Buckets::try_from(count);
             assert_eq!(buckets.is_err(), invalid, "{count}");
             assert!(!invalid || matches!(buckets, Err(RedisStoreError::Invalid(_))));
-            // What a Store records in Redis reads back as the same count, or fails to read.
+            // The configuration and Redis parsers must accept the same counts.
             let recorded = Value::BulkString(count.to_string().into_bytes());
             let read = Buckets::from_redis_value(recorded);
             assert_eq!(read.ok(), buckets.ok(), "{count}");

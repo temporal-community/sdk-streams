@@ -1,5 +1,5 @@
-//! What an append tells the notifiers that have watches on its Stream. `rules.rs` has the rules for
-//! the outbox.
+//! Tests the notifications that an append publishes for a watched Stream. See `rules.rs` for
+//! checks on the outbox contents.
 
 use crate::support::{
     NOTIFIERS, NoRequestId, Redis, append, bucket, create, describe, outbox, reason, runtime,
@@ -52,7 +52,8 @@ async fn the_first_append_after_a_watch_tells_each_notifier_the_bucket() {
     );
 }
 
-// If the Record were there, the next try would find it and return, and nobody would wake the run.
+// An outbox failure must stop the write. Otherwise a retry could find the Record and skip the
+// notification.
 #[tokio::test]
 #[ignore = "needs Redis"]
 async fn an_append_writes_no_record_when_redis_refuses_to_mark_its_stream() {

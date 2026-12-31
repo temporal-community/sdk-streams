@@ -47,7 +47,7 @@ delayed request can't write out of order. See [Appends](crates/streams-redis/doc
 |---|---|---|
 | `servers` | | One server, or some nodes of a Redis Cluster, each from its URL |
 | `key_prefix` | `temporal-streams` | The prefix of every key |
-| `buckets` | 64 | The count of buckets that the Streams are in, from 1 to 1024 |
+| `buckets` | 64 | Number of buckets per key prefix, from 1 to 1024 |
 | `retention` | 7 days | How long a Stream stays after its create or its last written batch |
 | `fence` | `Fence::Off` | Whether a write of an earlier attempt of a Producer is refused |
 | `resend_window` | 16 | How many recent batches of each Stream the Store remembers by request id |
@@ -62,9 +62,12 @@ through the `SSL_CERT_FILE` variable, and the Store can't send a client certific
 Counts must be positive. `retention` and `wait.timeout` must be at least 1 ms.
 `response_timeout` must be positive and exceed `wait.timeout` by more than 100 ms.
 A Stream keeps its original retention.
-`buckets` is fixed for a key prefix. The first Store that creates or appends records it in Redis.
-A Store with another count fails its creates, reads and describes with `STORE_UNAVAILABLE`, and its
-appends wait. See [Buckets](crates/streams-redis/docs/redis.md#buckets) to pick it.
+
+Every Store of a key prefix needs the same `buckets` value. The first create or append records it in
+Redis, and it can't change after that. A Store with a different value retries its appends and
+returns `STORE_UNAVAILABLE` for create, read and describe. See
+[Buckets](crates/streams-redis/docs/redis.md#buckets) for how to choose the value.
+
 An append with a request id that is still in the `resend_window` returns the original offset and
 adds no Records. For a Workflow append, the Store also skips the Records that are already written
 for the same Workflow Task attempt. Retrying a client or Activity append on another Store can

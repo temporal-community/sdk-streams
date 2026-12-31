@@ -331,7 +331,7 @@ async def test_the_count_of_buckets_reaches_the_store(redis: Redis):
     await store.create_stream(
         CreateStreamRequest(stream_id="s"), request_id="", context=CONTEXT
     )
-    # Redis has the count of the Store, and with one bucket each Stream is in bucket 0.
+    # Redis must have the count of the Store. With one bucket, every Stream is in bucket 0.
     assert redis.command("GET", f"{prefix}:{{{prefix}/buckets}}") == "$1\r\n1\r\n"
     meta = f"{prefix}:{{{prefix}/0}}:s:meta"
     assert redis.command("HGET", meta, "v") == "$1\r\n1\r\n"

@@ -46,7 +46,7 @@ pub struct RedisStore {
 pub(crate) struct Link {
     pub(crate) settings: Settings,
     conns: OnceCell<Connections>,
-    // Set once Redis has the count of buckets of the settings.
+    // Caches a successful bucket count check for the lifetime of this Store.
     buckets_match: OnceLock<()>,
 }
 
@@ -206,9 +206,9 @@ impl Link {
         Ok(self.conns.get_or_try_init(open).await?)
     }
 
-    /// Checks that Redis has the count of buckets of the settings for the key prefix, until it once
-    /// has. A write records the count when Redis has none. A read then goes on, since no Store has
-    /// written a Stream of the prefix.
+    /// Checks that Redis has the configured bucket count for this prefix, and caches a match. If
+    /// Redis has no count, a write records it. A read goes on, since the prefix has no Streams yet,
+    /// and the next call checks again.
     pub(crate) async fn check_buckets(&self, call: CallKind) -> RedisStoreResult<()> {
         if self.buckets_match.get().is_some() {
             return Ok(());
@@ -216,15 +216,15 @@ impl Link {
         let key = buckets_key(&self.settings.key_prefix);
         let option = self.settings.buckets;
         let command = match call {
-            // The answer is the count of a Store that recorded one first, or none.
+            // `SET NX GET` returns the existing count, or nil if this write sets it.
             CallKind::Write => {
                 let first = SetOptions::default().conditional_set(ExistenceCheck::NX);
                 Cmd::set_options(&key, option, first.get(true))
             }
             CallKind::Read => Cmd::get(&key),
         };
-        // The `SET` gets no `WAIT`, also with the `wait` option. A `WAIT` covers what its own
-        // connection wrote, and the `SET` of a Store that finds the count writes nothing.
+        // Skip `WAIT` for the count, even with the `wait` option. `WAIT` applies to writes on its
+        // own connection, and `SET NX` writes nothing when Redis already has the count.
         let mut conn = self.conns().await?.shared();
         let recorded = match command.query_async::<Value>(&mut conn).await {
             Ok(value) => {

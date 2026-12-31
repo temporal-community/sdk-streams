@@ -1,6 +1,5 @@
-//! The cases that only a Redis Cluster has. They are the node of a read that waits, the slots of
-//! the buckets, a call that the client sends twice, a slot that migrates, and options for the
-//! wrong kind of servers.
+//! Redis Cluster tests for blocking reads, bucket placement, calls that the cluster client sends
+//! twice, slot migration and options for the wrong kind of servers.
 
 use crate::{
     reads::{page, until_blocked, waiting},
@@ -114,7 +113,7 @@ async fn the_streams_of_a_bucket_share_a_slot_and_buckets_and_prefixes_spread() 
     }
     assert_eq!(slots.len(), 1, "{pair:?}");
 
-    // The buckets of these Streams are in different slots, which are on every node.
+    // Here each bucket of these Streams has a separate slot, and every node has some of them.
     let spread: Vec<_> = (0..128).map(|n| format!("spread-{n}")).collect();
     let mut slots = BTreeSet::new();
     for id in &spread {
@@ -138,7 +137,7 @@ async fn the_streams_of_a_bucket_share_a_slot_and_buckets_and_prefixes_spread() 
         assert!(served, "{slots:?}");
     }
 
-    // Another prefix has another hash tag for the same Stream, and here another slot.
+    // For this Stream the second prefix changes both the hash tag and the slot.
     let mut options = cluster.options();
     options.key_prefix = "other".parse().unwrap();
     let other = runtime(options);
@@ -350,7 +349,7 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     assert_eq!(all.records.last().unwrap().offset, newest.last_offset);
 }
 
-// The test above has the appends to a Stream with no watch, which go on.
+// When a watched Stream needs a new outbox key, its append must wait until migration ends.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Redis"]
 async fn an_append_to_a_watched_stream_waits_for_the_outbox_while_its_slot_migrates() {
@@ -366,7 +365,8 @@ async fn an_append_to_a_watched_stream_waits_for_the_outbox_while_its_slot_migra
     let mut admin = migration.source.admin().await;
     watch(&mut admin, PREFIX, "s", &NOTIFIERS[..1]).await;
 
-    // The first try learns of the watch. Redis refuses the next one, because it would make a key.
+    // The first script call returns `WATCHED`. Redis refuses the retry, because the outbox doesn't
+    // exist and its slot migrates.
     let (before, tries) = (
         store.describe_stream(&describe("s")).await,
         cluster.scripts(),

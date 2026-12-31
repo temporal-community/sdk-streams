@@ -10,15 +10,15 @@ pub(crate) struct StreamKeys {
     tag: String,
 }
 
-/// Returns the key of the count of buckets of a prefix.
+/// Returns the Redis key that stores the bucket count for `prefix`.
 pub(crate) fn buckets_key(prefix: &KeyPrefix) -> String {
     let prefix = prefix.as_str();
     format!("{prefix}:{{{prefix}/buckets}}")
 }
 
 impl StreamKeys {
-    // The prefix has no `{`, `}` or `/`, so the tag is the first `{...}` of a key whatever
-    // characters the id has, and no two prefixes or buckets have the same tag.
+    // A prefix can't contain `{`, `}` or `/`. So the tag is the first `{...}` of a key, even when
+    // the Stream id has braces, and each pair of prefix and bucket has a different tag.
     pub(crate) fn new(prefix: &KeyPrefix, buckets: Buckets, stream_id: &str) -> Self {
         let mut head = [0; 8];
         head.copy_from_slice(&Sha256::digest(stream_id.as_bytes())[..8]);
@@ -37,8 +37,8 @@ impl StreamKeys {
         crc16::State::<crc16::XMODEM>::calculate(self.tag.as_bytes()) % 16384
     }
 
-    // The id has no end mark, so keys stay unique only while no suffix ends with `:` and another
-    // suffix.
+    // A Stream id can contain `:`, so no suffix may end with `:` and another suffix. A suffix
+    // `x:meta` could give the Stream `s` the meta key of the Stream `s:x`.
     pub(crate) fn meta(&self) -> String {
         format!("{}:meta", self.base)
     }
@@ -59,8 +59,8 @@ impl StreamKeys {
         format!("{}:window:{store:032x}", self.base)
     }
 
-    /// Returns the outbox of the bucket, which all its Streams share. A key of a Stream has a
-    /// suffix after the id, so no Stream id gives this key.
+    /// Returns the shared outbox key for this bucket. Stream keys have a suffix after the id, so a
+    /// Stream called `outbox` uses different keys.
     pub(crate) fn outbox(&self) -> String {
         format!("{}:outbox", self.bucket)
     }
@@ -73,7 +73,7 @@ mod tests {
     // A Store of another release or language must find every Stream in the same bucket.
     #[test]
     fn the_bucket_of_a_stream_never_changes() {
-        // Each count that isn't a power of two tells a modulo from a mask of the hash.
+        // A count of 1000 distinguishes modulo from a bit mask.
         let vectors = [
             ("s", 64, 61, 8779),
             ("orders-42", 64, 20, 16046),
@@ -111,8 +111,9 @@ mod tests {
         assert_eq!(buckets_key(&p), "p:{p/buckets}");
     }
 
-    // The Store finds the node of a Stream by the slot of its tag, so Redis must take that tag
-    // from each key, for every prefix that the Store accepts.
+    // Redis and the Store must use the same hash tag for a key, or the Store looks for the Stream
+    // on the wrong node. This holds for every prefix that the Store accepts, and for a Stream id
+    // with braces.
     #[test]
     fn redis_takes_the_tag_of_the_bucket_from_a_key() {
         let buckets = Buckets::try_from(64).unwrap();

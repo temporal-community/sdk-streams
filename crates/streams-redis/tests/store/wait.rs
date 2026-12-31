@@ -258,8 +258,8 @@ async fn a_cluster_write_waits_for_the_replica_of_its_own_node() {
     assert_eq!(retried, Ok(MADE));
 }
 
-// The `SET` of the count gets no `WAIT`, so a Store that starts while the shard of the count has
-// no replica still writes the Streams of the other shards.
+// The Store skips `WAIT` for the bucket count. So a new Store can write to the other shards while
+// the shard of the count has no replica.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Redis"]
 async fn a_new_store_writes_while_the_shard_of_the_count_has_no_replica() {
