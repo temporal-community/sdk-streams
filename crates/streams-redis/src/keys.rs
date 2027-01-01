@@ -31,4 +31,12 @@ impl StreamKeys {
     pub(crate) fn producers(&self) -> String {
         format!("{}:producers", self.base)
     }
+
+    pub(crate) fn tries(&self, store: u128) -> String {
+        format!("{}:tries:{store:032x}", self.base)
+    }
+
+    pub(crate) fn window(&self, store: u128) -> String {
+        format!("{}:window:{store:032x}", self.base)
+    }
 }

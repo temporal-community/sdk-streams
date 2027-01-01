@@ -1,19 +1,25 @@
 //! When a Stream expires, and what an expired Stream answers.
 
 use crate::{
+    order::records,
     reads::until_blocked,
     support::{
-        MADE, NoRequestId, Redis, append, create, describe, keys, read, reason, runtime, standalone,
+        MADE, NoRequestId, Proxy, Redis, append, create, describe, keys, read, reason, record,
+        runtime, standalone, store_keys, workflow_append,
     },
 };
 use redis::aio::MultiplexedConnection;
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 use temporalio_streams_redis::proto::{
-    CreateStreamRequest, ReadRecordsResponse, StreamErrorReason, StreamIdConflictPolicy,
+    AppendRecordsRequest, CreateStreamRequest, ReadRecordsResponse, StreamErrorReason,
+    StreamIdConflictPolicy,
 };
 
 /// How long the meta key stays after its Stream expired, in ms.
 const TOMBSTONE: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Minimum time that a Store keeps its window after a write, in ms.
+const WINDOW_KEPT: i64 = 24 * 60 * 60 * 1000;
 
 /// Maximum TTL that a script gets, in ms.
 const MAX_TTL: u128 = 1 << 52;
@@ -37,11 +43,13 @@ async fn expiry(admin: &mut MultiplexedConnection, keys: &[String; 3]) -> (i64, 
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Redis"]
-async fn the_retention_starts_again_at_each_append() {
+async fn each_append_starts_the_retention_again_and_that_of_the_window_of_its_store() {
     #[derive(Debug)]
     enum Call {
         Create,
         Append,
+        /// An append of two Records that starts at this position of a Workflow Task attempt.
+        Workflow(i64),
         Resend,
         RetryCreate,
         UseExisting,
@@ -71,6 +79,8 @@ async fn the_retention_starts_again_at_each_append() {
         let retention = ttl.as_millis().min(MAX_TTL) as i64;
         let mut wrote = (0, 0);
         let mut appends = 0;
+        // Track window expiry separately for each Store that wrote Records.
+        let mut windows = BTreeMap::new();
         for (call, via) in [
             (Call::Create, 0),
             (Call::Read, 1),
@@ -78,12 +88,15 @@ async fn the_retention_starts_again_at_each_append() {
             (Call::RetryCreate, 1),
             (Call::UseExisting, 1),
             (Call::Append, 1),
-            (Call::Resend, 0),
+            (Call::Resend, 1),
             (Call::RetryCreate, 1),
             (Call::UseExisting, 1),
             (Call::Read, 1),
             (Call::Describe, 1),
             (Call::Append, 0),
+            (Call::Workflow(1), 1),
+            // The Stream has the first Record of this append, so the Store writes only the second.
+            (Call::Workflow(2), 0),
         ] {
             let store = &stores[via];
             let context = format!("case {case}, {call:?}");
@@ -103,6 +116,15 @@ async fn the_retention_starts_again_at_each_append() {
                         .append_records(&append("s", &[b"x", b"y"]), &request_id)
                         .await
                         .unwrap();
+                    true
+                }
+                Call::Workflow(sequence) => {
+                    let request = AppendRecordsRequest {
+                        sequence,
+                        records: vec![record(b"x"), record(b"y")],
+                        ..workflow_append(1, 0, b"")
+                    };
+                    store.append_no_id(&request).await.unwrap();
                     true
                 }
                 Call::Resend => {
@@ -148,8 +170,58 @@ async fn the_retention_starts_again_at_each_append() {
             // A key that the Stream doesn't have yet gets its expiry with its first write.
             let mut others = expiries[1..].iter().filter(|at| **at != -2);
             assert!(others.all(|at| *at == exp), "{expiries:?}, {context}");
+            if matches!(call, Call::Append | Call::Workflow(_)) {
+                windows.insert(via, exp.max(exp - retention + WINDOW_KEPT));
+            }
+            let mut expiries: Vec<i64> = Vec::new();
+            for window in store_keys(&mut admin, &prefix, "s", "window").await {
+                let mut expiry = redis::cmd("PEXPIRETIME");
+                expiries.push(expiry.arg(window).query_async(&mut admin).await.unwrap());
+            }
+            expiries.sort();
+            let mut wanted: Vec<i64> = windows.values().copied().collect();
+            wanted.sort();
+            assert_eq!(expiries, wanted, "{context}");
         }
     }
+}
+
+// A retry of an append finds its batch also after more than the retention. The reply of the first
+// Store is lost, and its retry waits at the proxy. The second Store keeps the Stream from expiring.
+#[tokio::test]
+#[ignore = "needs Redis"]
+async fn a_retry_after_more_than_the_retention_writes_nothing() {
+    let redis = Redis::start(&[]);
+    let mut admin = redis.admin().await;
+    let proxy = Proxy::start(redis.port).await;
+    let [store, other] = [proxy.url(), redis.url()].map(|url| {
+        let mut options = standalone(url);
+        // Long enough for the second Store to append again in time, also on a slow host.
+        options.retention = Duration::from_secs(2);
+        runtime(options)
+    });
+    store.create_no_id(&create("s")).await.unwrap();
+    store.append_no_id(&append("s", &[b"warm"])).await.unwrap();
+    let scripts = proxy.scripts();
+    proxy.pass(scripts + 1);
+    proxy.lose_next_reply();
+    let retried = append("s", &[b"retried"]);
+    let retried = store.append_records(&retried, "");
+    proxy.until_scripts(scripts + 2).await;
+    let (exp, _) = expiry(&mut admin, &keys("temporal-streams", "s")).await;
+    while time_ms(&mut admin).await <= exp {
+        let appended = other.append_no_id(&append("s", &[b"other"])).await.unwrap();
+        // The read ends after 100 ms, because the Stream gets no Record after this one.
+        let mut request = read("s", &appended.last_offset);
+        request.wait = Some(Default::default());
+        request.wait.as_mut().unwrap().nanos = 100_000_000;
+        other.read_records(&request).await.unwrap();
+    }
+    proxy.pass(usize::MAX);
+    let appended = retried.await.unwrap();
+    let mut copies = records(&other, "s").await;
+    copies.retain(|(data, _)| data == b"retried");
+    assert_eq!(copies, [(b"retried".to_vec(), appended.last_offset)]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

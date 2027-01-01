@@ -103,12 +103,12 @@ fn outage(error: &RedisError) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{AnyReason, AppendError, AppendReason, DescribeError, DescribeReason};
 
     /// Parses the error from its wire form, so its code and detail split as in a real reply.
-    fn reply(text: &str) -> RedisStoreError {
+    pub(crate) fn reply(text: &str) -> RedisStoreError {
         redis::parse_redis_value(format!("-{text}\r\n").as_bytes())
             .unwrap()
             .extract_error()

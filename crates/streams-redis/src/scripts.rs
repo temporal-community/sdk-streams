@@ -9,8 +9,8 @@ use crate::{
 };
 use prost::Message;
 use redis::{
-    Cmd, ErrorKind, FromRedisValue, ParsingError, RedisResult, RedisWrite, Script, ServerErrorKind,
-    ToRedisArgs, Value, aio::ConnectionLike, from_redis_value,
+    Cmd, ErrorKind, FromRedisValue, ParsingError, RedisError, RedisResult, RedisWrite, Script,
+    ServerErrorKind, ToRedisArgs, Value, aio::ConnectionLike, from_redis_value,
 };
 use std::{num::NonZeroUsize, sync::LazyLock, time::Duration};
 
@@ -66,10 +66,10 @@ impl ScriptCall {
     // `NOSCRIPT` means nothing ran, so loading and retrying cannot duplicate a write.
     // The caller decodes the result to distinguish corrupt data from protocol failures.
     pub(crate) async fn run(&self, conn: &mut impl ConnectionLike) -> RedisResult<Value> {
-        match self.cmd.query_async(conn).await {
+        match whole(conn.req_packed_command(&self.cmd).await?) {
             Err(error) if error.kind() == ErrorKind::Server(ServerErrorKind::NoScript) => {
                 self.script.load_async(conn).await?;
-                self.cmd.query_async(conn).await
+                whole(conn.req_packed_command(&self.cmd).await?)
             }
             result => result,
         }
@@ -94,10 +94,17 @@ impl ScriptCall {
             answers = pipe.query_async(conn).await?;
         }
         let (answer, acknowledged) = answers;
-        Ok((
-            answer.extract_error()?,
-            from_redis_value(acknowledged.extract_error()?)?,
-        ))
+        let answer = whole(answer)?;
+        Ok((answer, from_redis_value(whole(acknowledged)?)?))
+    }
+}
+
+// The script returns rejected appends as individual results. A top-level error means the script
+// itself failed.
+fn whole(answer: Value) -> RedisResult<Value> {
+    match answer {
+        Value::ServerError(error) => Err(error.into()),
+        answer => Ok(answer),
     }
 }
 
@@ -159,31 +166,55 @@ impl ToRedisArgs for CreateArgs {
     }
 }
 
-pub(crate) struct AppendArgs<'a> {
-    pub(crate) field: &'a [u8],
+/// An encoded append for the Lua script. The Store builds it once per call to reuse the request
+/// key across retries.
+pub(crate) struct Batch {
+    pub(crate) field: Vec<u8>,
     pub(crate) attempt: AttemptKey,
     pub(crate) request: RequestKey,
+    pub(crate) sequence: i64,
+    pub(crate) producer: Vec<u8>,
+    pub(crate) bodies: Vec<Vec<u8>>,
+}
+
+impl Batch {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bodies.iter().map(Vec::len).sum()
+    }
+}
+
+impl ToRedisArgs for Batch {
+    fn write_redis_args<W: ?Sized + RedisWrite>(&self, out: &mut W) {
+        out.write_arg(&self.field);
+        out.write_arg(&self.attempt);
+        out.write_arg(&self.request);
+        self.sequence.write_redis_args(out);
+        out.write_arg(&self.producer);
+        self.bodies.len().write_redis_args(out);
+        self.bodies.write_redis_args(out);
+    }
+}
+
+/// The arguments of the append script for one request, with the batches in call order.
+pub(crate) struct AppendArgs<'a> {
     pub(crate) fence: Fence,
     pub(crate) window: NonZeroUsize,
-    pub(crate) then: AfterWrite,
-    pub(crate) producer: &'a Producer,
-    pub(crate) bodies: Vec<Vec<u8>>,
+    pub(crate) try_number: u64,
+    pub(crate) batches: Vec<&'a Batch>,
 }
 
 impl ToRedisArgs for AppendArgs<'_> {
     fn write_redis_args<W: ?Sized + RedisWrite>(&self, out: &mut W) {
-        out.write_arg(self.field);
-        out.write_arg(&self.attempt);
-        out.write_arg(&self.request);
         self.fence.write_redis_args(out);
-        // A Lua number holds `window * 40` exactly only up to 2^53, so a window above `u32::MAX`
-        // counts as that. A value of Redis holds 512 MB, so no Producer has that many batches.
+        // Cap the window at `u32::MAX` to keep `window * 32` below Lua's exact integer limit of
+        // `2^53`. A 512 MB Redis value holds fewer entries than that.
         u32::try_from(self.window.get())
             .unwrap_or(u32::MAX)
             .write_redis_args(out);
-        self.then.write_redis_args(out);
-        out.write_arg(&self.producer.encode_to_vec());
-        self.bodies.write_redis_args(out);
+        self.try_number.write_redis_args(out);
+        for batch in &self.batches {
+            batch.write_redis_args(out);
+        }
     }
 }
 
@@ -218,19 +249,24 @@ impl FromRedisValue for Created {
     }
 }
 
-pub(crate) struct Appended {
-    pub(crate) first: EntryId,
-    pub(crate) last: EntryId,
+/// The script result for one append.
+pub(crate) enum Appended {
+    /// All Records of the batch are in the Stream, from this request or a previous one. The id is
+    /// that of the last Record, or `None` if its offset is unknown.
+    Written(Option<EntryId>),
+    /// An error for this append. The script continues with the other appends.
+    Refused(RedisError),
 }
 
 impl FromRedisValue for Appended {
     fn from_redis_value(value: Value) -> Result<Self, ParsingError> {
-        let (ms, first_seq, last_seq) = from_redis_value(value)?;
-        let id = |seq| EntryId { ms, seq };
-        Ok(Self {
-            first: id(first_seq),
-            last: id(last_seq),
-        })
+        match value {
+            Value::ServerError(error) => Ok(Self::Refused(error.into())),
+            value => {
+                let last: Option<(u64, u64)> = from_redis_value(value)?;
+                Ok(Self::Written(last.map(|(ms, seq)| EntryId { ms, seq })))
+            }
+        }
     }
 }
 

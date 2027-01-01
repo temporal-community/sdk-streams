@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import timedelta
+from types import CoroutineType
+from typing import Any
 
 import temporalio.streams
 from temporalio.api.streamservice.v1 import (
@@ -26,7 +28,8 @@ class RedisStreamStore(temporalio.streams.StreamStore):
 
     A failed call raises :py:class:`temporalio.streams.StreamError`. A failure
     of Redis or of the Store's setup, such as a wrong password, has the reason
-    ``STREAM_ERROR_REASON_STORE_UNAVAILABLE``.
+    ``STREAM_ERROR_REASON_STORE_UNAVAILABLE``. An append stays pending instead,
+    while the Store retries it with the same request key.
 
     A Redis key has no Temporal namespace, so a Stream id is unique in one Redis
     and key prefix. Give each namespace its own ``key_prefix`` to keep their
@@ -58,7 +61,10 @@ class RedisStreamStore(temporalio.streams.StreamStore):
         """Create a Redis Store.
 
         ``None`` uses the default. Counts and durations must be positive.
-        ``retention`` and ``wait_timeout`` must be at least 1 ms.
+        ``retention`` and ``wait_timeout`` must be at least 1 ms. With
+        ``wait_replicas``, ``response_timeout`` must exceed ``wait_timeout`` by more
+        than 100 ms. A ``wait_timeout`` without ``wait_replicas`` raises
+        ``ValueError``.
 
         Args:
             url: A ``redis://`` or ``rediss://`` URL, or the URLs of some nodes of
@@ -70,24 +76,34 @@ class RedisStreamStore(temporalio.streams.StreamStore):
             retention: How long a Stream stays after its create or the last
                 append that wrote a batch, 7 days by default. The Stream then
                 expires. A Stream keeps the retention of the Store that created it.
-                A replay reads the Records again, so set it to cover the time from
-                the last append until the History of each Workflow that reads the
-                Stream is deleted.
+                Set it to cover the time from the last append until the last read of
+                a client or an Activity.
             fence: Whether the Store refuses a write from an earlier attempt of a
                 Producer, with ``STREAM_ERROR_REASON_FENCED``, once a later
-                attempt of it has written to the Stream. A remembered resend
-                still returns its original offsets.
-            resend_window: The number of batches of each Producer of a Stream
-                whose request id the Store remembers, 16 by default. An append of
-                the same attempt with a remembered request id writes nothing and
-                returns the offsets of the first write.
-            response_timeout: How long a call waits for Redis to respond, 5
-                seconds by default.
+                attempt writes to the Stream. An append with a request id that is
+                still in the ``resend_window`` returns its original offset, even
+                after a newer attempt writes. Use the same setting for all Stores
+                that write to a Stream, to avoid duplicate Records from older
+                Workflow Task attempts.
+            resend_window: How many recent batches of each Stream this Store
+                remembers by request id, 16 by default. Until the Stream expires, an
+                append with a remembered request id returns the original offset and
+                adds no Records. A request to Redis has at most this many appends.
+
+                Redis keeps the request ids for 24 hours after the last batch that
+                this Store wrote to the Stream, or for the Stream's ``retention``
+                after it if that is longer. If this Store can't reach Redis for
+                longer than that, while another Store keeps the Stream from
+                expiring, its retry of a client or Activity append can duplicate the
+                Records.
+            response_timeout: How long to wait for each Redis response, 5 seconds
+                by default. An append can take longer, since the Store retries it.
             wait_replicas: The number of replicas that must have a write before
                 its call succeeds, with the Redis command ``WAIT``. By default a
                 write waits for none, and a failover can lose it.
             wait_timeout: How long a write waits for those replicas, 1 second by
-                default. Keep it well below ``response_timeout``.
+                default. ``response_timeout`` must be more than 100 ms above it,
+                since Redis ends a wait at its next timer tick, up to 100 ms late.
             max_blocking_connections: Maximum number of calls that block on Redis
                 at a time, each on its own connection, 256 by default. It holds
                 for the reads of one Redis node that wait for a Record, and again
@@ -128,18 +144,29 @@ class RedisStreamStore(temporalio.streams.StreamStore):
         )
         return CreateStreamResponse.FromString(response)
 
-    async def append_records(
+    def append_records(
         self,
         request: AppendRecordsRequest,
         *,
         request_id: str,
         context: temporalio.streams.StreamStoreCallContext,
-    ) -> AppendRecordsResponse:
-        """See base class."""
-        response = await self._store.append_records(
-            request.SerializeToString(), request_id
-        )
-        return AppendRecordsResponse.FromString(response)
+    ) -> CoroutineType[Any, Any, AppendRecordsResponse]:
+        """Queue an append and return a coroutine for its result.
+
+        The Store writes the appends to a Stream in call order, even if you await
+        the coroutines in a different order.
+
+        If you cancel a coroutine that has started, the Store stops retrying its
+        append. Redis can still finish a request in progress. Cancellations reach
+        the Store in the order that you make them. If a coroutine is closed or
+        cancelled before it starts, its append is still written.
+        """
+        response = self._store.append_records(request.SerializeToString(), request_id)
+
+        async def appended() -> AppendRecordsResponse:
+            return AppendRecordsResponse.FromString(await response)
+
+        return appended()
 
     async def read_records(
         self,

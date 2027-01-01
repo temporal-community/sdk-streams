@@ -32,13 +32,27 @@ The runtime takes the limits of a batch, which are settings of the Stream config
 calls the Store. The Store has none. The crate exports the trait, the runtime, their errors and the
 protos, so you don't need another crate.
 
+Call `append_records` inside a Tokio runtime. The Store queues the append before it returns the
+future. One task per Stream sends the queued appends in call order, several of them in one request.
+The task runs on the runtime of the append that started it. If that runtime stops, the queued
+appends fail with `STORE_UNAVAILABLE`, and the `StreamRuntime` reports that as `STORE_CORRUPT`.
+
+During an outage, the Store retries the pending appends with the same request keys, so their futures
+stay pending until Redis answers. If a caller drops a future, the Store stops retrying its append.
+The Redis client can still complete a request that it already has.
+
+Each Store numbers its append requests, retries included. For each Stream, Redis keeps the highest
+number of the Store for 24 hours after its last update. While Redis has that number, it rejects a
+request with a lower one, so a delayed request can't write out of order. After that time, a delayed
+request can write out of order. See [Appends](crates/streams-redis/docs/redis.md#appends).
+
 | Option | Default | Use |
 |---|---|---|
 | `servers` | | One server, or some nodes of a Redis Cluster, each from its URL |
 | `key_prefix` | `temporal-streams` | The prefix of every key |
 | `retention` | 7 days | How long a Stream stays after its create or its last written batch |
 | `fence` | `Fence::Off` | Whether a write of an earlier attempt of a Producer is refused |
-| `resend_window` | 16 | The batches of a Producer whose request id the Store remembers |
+| `resend_window` | 16 | How many recent batches of each Stream the Store remembers by request id |
 | `response_timeout` | 5 s | How long a call waits for Redis |
 | `wait` | none | The replicas that each write waits for, with `WAIT`, and for how long |
 | `max_blocking_connections` | 256 | The reads and the writes that can block at a time |
@@ -48,13 +62,26 @@ TLS and verifies the server against the root certificates of the system. A priva
 through the `SSL_CERT_FILE` variable, and the Store can't send a client certificate.
 
 Counts must be positive. `retention` and `wait.timeout` must be at least 1 ms.
-`response_timeout` must be positive. A Stream keeps its original retention.
+`response_timeout` must be positive and exceed `wait.timeout` by more than 100 ms.
+A Stream keeps its original retention.
+
+Each Store remembers the last `resend_window` batches that it wrote to a Stream, by request id.
+Until the Stream expires, an append with a remembered request id returns the original offset and
+adds no Records. Redis keeps the request ids of a Store for 24 hours after its last batch, or for
+the Stream's `retention` after it if that is longer.
+
+Retrying a client or Activity append on another Store can duplicate its Records. The Store's own
+retry can duplicate them only if it can't reach Redis for longer than that time, while another Store
+keeps the Stream from expiring. For a Workflow append, the Store also skips the Records that are
+already written for the same Workflow Task attempt, by this Store or another one.
+
 See the [operator guide](crates/streams-redis/docs/redis.md) for access, persistence and storage.
 
-A Workflow that reads a Stream reads the same Records again each time it replays, also after a
-reset. Retention starts at the create, and only an append that writes a batch restarts it. A read
-doesn't. So set `retention` to cover the time from the last append until the History of
-each Workflow that reads the Stream is deleted. Expired Records cannot be recovered for replay.
+Workflow code can append to a Stream of this Store, but it can't read one yet.
+
+Retention starts at the create, and only an append that writes a batch restarts it. A read doesn't.
+So set `retention` to cover the time from the last append until the last read of a client or an
+Activity. Expired Records cannot be recovered.
 
 ## Building
 
