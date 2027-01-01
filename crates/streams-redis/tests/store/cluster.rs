@@ -1,15 +1,15 @@
-//! The cases that only a Redis Cluster has. They are the node of a read that waits, a call that
-//! the client sends twice, a slot that migrates, and options for the wrong kind of servers.
+//! Redis Cluster tests for blocking reads, bucket placement, calls that the cluster client sends
+//! twice, slot migration and options for the wrong kind of servers.
 
 use crate::{
     reads::{page, until_blocked, waiting},
     support::{
-        Cluster, NoRequestId, Redis, Rng, append, create, describe, keys, read, reason, runtime,
-        seeds, standalone, store_keys, workflow_append,
+        Cluster, NOTIFIERS, NoRequestId, Redis, Rng, append, base, bucket, create, describe, keys,
+        outbox, read, reason, runtime, seeds, standalone, store_keys, watch, workflow_append,
     },
 };
 use futures_util::FutureExt;
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use temporalio_streams_redis::{
     AnyReason, CreateReason, RedisServers, RedisStoreOptions, proto::StreamErrorReason,
 };
@@ -55,7 +55,8 @@ async fn a_null_endpoint_uses_the_host_of_the_seed_that_answered() {
 async fn a_waiting_read_blocks_on_the_node_of_its_stream() {
     let cluster = Cluster::start().await;
     let store = Arc::new(runtime(cluster.options()));
-    // The characters of a hash tag and of the Store's own escapes, and one that isn't ASCII.
+    // The hash tag of a key is `<prefix>/<bucket>`, also when the Stream id has braces or
+    // characters that aren't ASCII.
     let characters = ['a', '7', '{', '}', '%', ':', '-', 'é'];
     for seed in seeds(1) {
         let mut rng = Rng::new(seed);
@@ -80,6 +81,77 @@ async fn a_waiting_read_blocks_on_the_node_of_its_stream() {
             );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Redis"]
+async fn the_streams_of_a_bucket_share_a_slot_and_buckets_and_prefixes_spread() {
+    let cluster = Cluster::start().await;
+    let store = runtime(cluster.options());
+    let node = &cluster.nodes[0];
+    let mut admin = cluster.admin().await;
+    // Two Streams of one bucket, each with every kind of key.
+    let ids = (0..).map(|n| format!("pair-{n}"));
+    let pair: Vec<_> = ids
+        .filter(|id| bucket(id) == bucket("pair-0"))
+        .take(2)
+        .collect();
+    let mut slots = BTreeSet::new();
+    for id in &pair {
+        store.create_no_id(&create(id)).await.unwrap();
+        store.append_no_id(&append(id, &[b"a"])).await.unwrap();
+        let pattern = format!("{}:*", base(PREFIX, id));
+        let written: Vec<String> = redis::cmd("KEYS")
+            .arg(pattern)
+            .query_async(&mut admin)
+            .await
+            .unwrap();
+        // The meta key, the log, the Producers, the request number and the window of the Store.
+        assert_eq!(written.len(), 5, "{written:?}");
+        for key in &written {
+            slots.insert(slot_of(node, key).await);
+        }
+    }
+    assert_eq!(slots.len(), 1, "{pair:?}");
+
+    // Here each bucket of these Streams has a separate slot, and every node has some of them.
+    let spread: Vec<_> = (0..128).map(|n| format!("spread-{n}")).collect();
+    let mut slots = BTreeSet::new();
+    for id in &spread {
+        store.create_no_id(&create(id)).await.unwrap();
+        let [meta, ..] = keys(PREFIX, id);
+        let exists: bool = redis::cmd("EXISTS")
+            .arg(&meta)
+            .query_async(&mut admin)
+            .await
+            .unwrap();
+        assert!(exists, "{meta}");
+        slots.insert(slot_of(node, &meta).await);
+    }
+    let buckets: BTreeSet<_> = spread.iter().map(|id| bucket(id)).collect();
+    assert!(buckets.len() > 1);
+    assert_eq!(slots.len(), buckets.len());
+    for at in &cluster.nodes {
+        let served = slots
+            .iter()
+            .any(|&slot| cluster.node_of(slot).port == at.port);
+        assert!(served, "{slots:?}");
+    }
+
+    // For this Stream the second prefix changes both the hash tag and the slot.
+    let mut options = cluster.options();
+    options.key_prefix = "other".parse().unwrap();
+    let other = runtime(options);
+    other.create_no_id(&create("spread-0")).await.unwrap();
+    let [theirs, ..] = keys("other", "spread-0");
+    let exists: bool = redis::cmd("EXISTS")
+        .arg(&theirs)
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    assert!(exists, "{theirs}");
+    let [ours, ..] = keys(PREFIX, "spread-0");
+    assert_ne!(slot_of(node, &theirs).await, slot_of(node, &ours).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -203,11 +275,10 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     store.create_no_id(&create("s")).await.unwrap();
     store.append_no_id(&append("s", &[b"a"])).await.unwrap();
 
-    // A Stream with no Record in the slot of `s`. Its first append makes its log and its
+    // A Stream with no Record in the bucket of `s`. Its first append makes its log and its
     // Producers, so its keys exist only in part while the slot migrates, on either node.
-    let slot = |id: &str| crc16::State::<crc16::XMODEM>::calculate(id.as_bytes()) % 16384;
     let mut ids = (0..).map(|n| format!("fresh-{n}"));
-    let fresh = ids.find(|id| slot(id) == slot("s")).unwrap();
+    let fresh = ids.find(|id| bucket(id) == bucket("s")).unwrap();
     store.create_no_id(&create(&fresh)).await.unwrap();
     let [meta, log, producers] = keys(PREFIX, "s");
     let [fresh_meta, fresh_log, _] = keys(PREFIX, &fresh);
@@ -278,6 +349,49 @@ async fn a_stream_is_served_while_its_slot_migrates() {
     let all = store.read_records(&read("s", &[])).await.unwrap();
     assert_eq!(all.records.len(), 6);
     assert_eq!(all.records.last().unwrap().offset, newest.last_offset);
+}
+
+// When a watched Stream needs a new outbox key, its append must wait until migration ends.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Redis"]
+async fn an_append_to_a_watched_stream_waits_for_the_outbox_while_its_slot_migrates() {
+    let cluster = Cluster::start().await;
+    let mut options = cluster.options();
+    // The cluster connection tries a call again for most of this time.
+    options.response_timeout = Duration::from_secs(1);
+    let store = runtime(options);
+    store.create_no_id(&create("s")).await.unwrap();
+    store.append_no_id(&append("s", &[b"a"])).await.unwrap();
+    let [meta, log, producers] = keys(PREFIX, "s");
+    let migration = Migration::start(&cluster, &meta).await;
+    let mut admin = migration.source.admin().await;
+    watch(&mut admin, PREFIX, "s", &NOTIFIERS[..1]).await;
+
+    // The first script call returns `WATCHED`. Redis refuses the retry, because the outbox doesn't
+    // exist and its slot migrates.
+    let (before, tries) = (
+        store.describe_stream(&describe("s")).await,
+        cluster.scripts(),
+    );
+    let second = append("s", &[b"b"]);
+    let mut waits = Box::pin(store.append_no_id(&second));
+    assert!(waits.as_mut().now_or_never().is_none());
+    cluster.until_scripts(tries + 3).await;
+    assert!(waits.as_mut().now_or_never().is_none());
+    assert_eq!(store.describe_stream(&describe("s")).await, before);
+
+    let tries = store_keys(&mut admin, PREFIX, "s", "tries").await;
+    let window = store_keys(&mut admin, PREFIX, "s", "window").await;
+    let target = migration.target;
+    migration
+        .move_keys(&[&meta, &log, &producers, &tries[0], &window[0]])
+        .await;
+    migration.finish().await;
+    waits.await.unwrap();
+    let mut due = redis::cmd("ZRANGE");
+    due.arg(outbox(PREFIX, "s")).arg(0).arg(-1);
+    let due: Vec<String> = due.query_async(&mut target.admin().await).await.unwrap();
+    assert_eq!(due, [format!("{}s", NOTIFIERS[0])]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

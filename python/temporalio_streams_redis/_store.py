@@ -49,6 +49,7 @@ class RedisStreamStore(temporalio.streams.StreamStore):
         *,
         cluster: bool = False,
         key_prefix: str | None = None,
+        buckets: int | None = None,
         retention: timedelta | None = None,
         fence: bool = False,
         resend_window: int | None = None,
@@ -73,6 +74,13 @@ class RedisStreamStore(temporalio.streams.StreamStore):
             cluster: Whether the URLs are nodes of a Redis Cluster.
             key_prefix: The prefix of every key, ``temporal-streams`` by default.
                 It has only letters, digits and the characters ``-._~:``.
+            buckets: Number of buckets per key prefix, from 1 to 1024. Defaults to
+                64. Each bucket has a distinct Redis Cluster hash tag, so more
+                buckets can spread the Streams over more shards. Every Store of a
+                key prefix needs the same count. The first create or append records
+                it in Redis, and it can't change after that. A Store with a
+                different count retries its appends, and its creates, reads and
+                describes raise ``STREAM_ERROR_REASON_STORE_UNAVAILABLE``.
             retention: How long a Stream stays after its create or the last
                 append that wrote a batch, 7 days by default. The Stream then
                 expires. A Stream keeps the retention of the Store that created it.
@@ -117,6 +125,7 @@ class RedisStreamStore(temporalio.streams.StreamStore):
                 "urls": [url] if isinstance(url, str) else list(url),
                 "cluster": cluster,
                 "key_prefix": key_prefix,
+                "buckets": buckets,
                 "retention": retention,
                 "fence": fence,
                 "resend_window": resend_window,

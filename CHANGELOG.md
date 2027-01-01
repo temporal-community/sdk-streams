@@ -31,3 +31,13 @@
 - Before it writes Records, the append script checks the permissions for the commands that run after
   the first `XADD` of an append.
 - `response_timeout` must exceed `wait.timeout` by more than 100 ms.
+- The Redis Store keeps the Streams of a key prefix in a fixed number of buckets, and the keys of a
+  bucket share a Redis Cluster slot. The `buckets` option sets the count. The default is 64 and the
+  maximum is 1024. The first create or append records the count in Redis. A Store that finds a
+  different or unreadable count retries its appends and returns `STORE_UNAVAILABLE` for create, read
+  and describe. An operator can repair an unreadable count with one `SET` of the original count. The
+  Redis user of a Reader needs `+get`.
+- An append that writes Records to a Stream with watches adds the Stream to the outbox of its bucket
+  and publishes the bucket number. A later release uses this to wake a Workflow run that waits for a
+  Record. This release doesn't register watches or wake runs. The Redis user of a Producer needs
+  `+hdel +zadd +publish` and the channels `&<prefix>:*`.

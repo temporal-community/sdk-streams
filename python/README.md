@@ -64,6 +64,7 @@ A `wait_timeout` without `wait_replicas` raises `ValueError`.
 | `url` | | One `redis://` or `rediss://` URL, or the URLs of some nodes of a cluster |
 | `cluster` | `False` | Set it for a Redis Cluster |
 | `key_prefix` | `temporal-streams` | The prefix of every key |
+| `buckets` | 64 | Number of buckets per key prefix, from 1 to 1024 |
 | `retention` | 7 days | How long a Stream stays after its create or its last written batch |
 | `fence` | `False` | Refuse a write of an earlier attempt of a Producer |
 | `resend_window` | 16 | How many recent batches of each Stream the Store remembers by request id |
@@ -75,6 +76,10 @@ A `wait_timeout` without `wait_replicas` raises `ValueError`.
 
 The URL sets the credentials and TLS. A Redis key has no Temporal namespace, so give each
 namespace its own `key_prefix`. A Stream keeps the `retention` of the Store that created it.
+
+Every Store of a key prefix needs the same `buckets` value. The first create or append records it in
+Redis, and it can't change after that. A Store with a different value retries its appends, and its
+creates, reads and describes raise `STORE_UNAVAILABLE`.
 
 Each Store remembers the last `resend_window` batches that it wrote to a Stream, by request id.
 Until the Stream expires, an append with a remembered request id returns the original offset and

@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 use temporalio_streams_redis::{
-    ClusterNodeUrl, KeyPrefix, RedisServers, RedisStoreError, RedisStoreOptions, RedisUrl,
+    Buckets, ClusterNodeUrl, KeyPrefix, RedisServers, RedisStoreError, RedisStoreOptions, RedisUrl,
     StreamError, StreamRuntime, WaitForReplicas,
     proto::{
         AppendRecordsRequest, CreateStreamRequest, DescribeStreamRequest, ReadRecordsRequest,
@@ -91,6 +91,7 @@ struct Options {
     urls: Vec<String>,
     cluster: bool,
     key_prefix: Option<String>,
+    buckets: Option<usize>,
     retention: Option<Duration>,
     fence: bool,
     resend_window: Option<usize>,
@@ -144,10 +145,12 @@ impl TryFrom<Options> for RedisStoreOptions {
             }
         };
         let key_prefix = options.key_prefix.map(KeyPrefix::try_from).transpose();
+        let buckets = options.buckets.map(Buckets::try_from).transpose();
         let window = positive("resend_window", options.resend_window)?;
         let connections = positive("max_blocking_connections", options.max_blocking_connections)?;
         let mut built = RedisStoreOptions::new(servers);
         built.key_prefix = key_prefix.map_err(invalid)?.unwrap_or(built.key_prefix);
+        built.buckets = buckets.map_err(invalid)?.unwrap_or(built.buckets);
         built.retention = options.retention.unwrap_or(built.retention);
         built.fence = options.fence.into();
         built.resend_window = window.unwrap_or(built.resend_window);

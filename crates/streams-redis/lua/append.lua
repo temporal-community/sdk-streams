@@ -3,6 +3,7 @@
 --
 -- KEYS: the meta key, the log, the Producers, the request number of the Store, the window of the
 -- Store.
+-- On a retry after `WATCHED`, `KEYS[6]` is the bucket outbox.
 -- ARGV:
 -- 1. `1` when the Store fences
 -- 2. The maximum number of batches in the window of the Store
@@ -20,14 +21,19 @@
 --
 -- Returns one result per call, in call order. It's the `<ms>` and the `<seq>` of the last Record,
 -- or `nil` if the batch already exists and its offset is unknown. A rejected call has its error as
--- the result, and the script goes on with the next call.
+-- the result, and the script goes on with the next call. If the Stream has watches and `KEYS` has
+-- no outbox, the script returns the error `WATCHED` and writes no Record.
 local meta, log, producers, tries, window = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
+local outbox = KEYS[6]
+local prefix, tag, bucket, stream_id = string.match(meta, '^(.-):({.-/(%d+)}):(.*):meta$')
 local fence, window_size, try = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3])
 -- Each window entry stores a 16-byte request key followed by two 8-byte offset components.
 local REQUEST, BATCH = 16, 32
 -- The size of one attempt in the state of a Workflow Producer. It has the attempt key, the first
 -- and the last written position, and the `<ms>` and the `<seq>` of the Record at the last position.
 local WRITTEN = ATTEMPT + 32
+-- The length of a notifier id.
+local NOTIFIER = 32
 -- How long Redis keeps the request number of a Store after a request, and the minimum time that it
 -- keeps the window after a write. The Store retries an append until an outage ends, and the retry
 -- must find the batch that it repeats. So this is longer than most outages. It's also longer than
@@ -99,7 +105,34 @@ require_write('HSET', producers, 'f', '')
 require_write('SET', window, '')
 require_write('PEXPIREAT', window, expires)
 check_expiry(meta, keys, expires)
+local function channel(notifier)
+  return prefix .. ':due:' .. notifier
+end
+-- Check these permissions even without watches. A missing one then shows at the first append,
+-- before any Workflow run waits for a Record.
+require_write('HDEL', meta, 'watched')
+require_write('ZADD', prefix .. ':' .. tag .. ':outbox', 0, '')
+require_write('PUBLISH', channel(''), bucket)
+-- The outbox often doesn't exist, and Redis refuses a script with a missing key while its slot
+-- migrates. So the Store passes the outbox only for a Stream with watches.
+if stream.watched and not outbox then
+  return redis.error_reply('WATCHED The Stream has watches, so the append needs the outbox')
+end
 local batches = redis.call('GET', window) or ''
+
+-- Adds the Stream to the outbox and publishes the bucket number, for each notifier with a watch.
+local function mark()
+  if not stream.watched then
+    return
+  end
+  for at = 1, #stream.watched, NOTIFIER do
+    local notifier = string.sub(stream.watched, at, at + NOTIFIER - 1)
+    redis.call('ZADD', outbox, 0, notifier .. stream_id)
+    redis.call('PUBLISH', channel(notifier), bucket)
+  end
+  redis.call('HDEL', meta, 'watched')
+  stream.watched = nil
+end
 
 -- Returns the result for one append. Each write advances `stream.newest` for the next append.
 local function append(call)
@@ -171,6 +204,9 @@ local function append(call)
     state = attempt
   end
   local first_body = ARGV[first_record]
+  -- Update the outbox before writing Records. If the outbox update failed after a write, a retry
+  -- could find the batch in the window of the Store and skip the notification.
+  mark()
   -- The first XADD can still reject a wrong-type log or a stale id. Do it before
   -- updating the metadata, including the mark of a previously lost log.
   redis.call('XADD', log, id(first_seq), 'p', call.producer, 'r', first_body)

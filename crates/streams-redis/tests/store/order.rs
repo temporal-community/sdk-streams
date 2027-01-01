@@ -219,6 +219,8 @@ async fn a_request_with_no_caller_left_ends_at_once_through_an_outage() {
         // Allow requests to time out while Redis pauses writes.
         options.response_timeout = Duration::from_millis(300);
         let store = runtime(options);
+        // Read before the outage to cache the bucket count. The proxy then sees only script calls.
+        store.read_records(&read("s", &[])).await.unwrap();
         let (start, end): (&[&str], &[&str]) = match outage {
             Outage::Full => (
                 &["CONFIG", "SET", "maxmemory", "1"],

@@ -10,7 +10,7 @@ the Store exchange encoded protos instead.
 
 The unreleased [Python package](python/README.md) exposes `RedisStreamStore`.
 
-Use a fresh `key_prefix` when replacing the namespace-based Store. See the
+The Store doesn't read the keys of the namespace-based Store. See the
 [storage format](crates/streams-redis/docs/redis.md#keys) before using an existing Redis deployment.
 
 ## Using the Store
@@ -50,6 +50,7 @@ request can write out of order. See [Appends](crates/streams-redis/docs/redis.md
 |---|---|---|
 | `servers` | | One server, or some nodes of a Redis Cluster, each from its URL |
 | `key_prefix` | `temporal-streams` | The prefix of every key |
+| `buckets` | 64 | Number of buckets per key prefix, from 1 to 1024 |
 | `retention` | 7 days | How long a Stream stays after its create or its last written batch |
 | `fence` | `Fence::Off` | Whether a write of an earlier attempt of a Producer is refused |
 | `resend_window` | 16 | How many recent batches of each Stream the Store remembers by request id |
@@ -64,6 +65,11 @@ through the `SSL_CERT_FILE` variable, and the Store can't send a client certific
 Counts must be positive. `retention` and `wait.timeout` must be at least 1 ms.
 `response_timeout` must be positive and exceed `wait.timeout` by more than 100 ms.
 A Stream keeps its original retention.
+
+Every Store of a key prefix needs the same `buckets` value. The first create or append records it in
+Redis, and it can't change after that. A Store with a different value retries its appends and
+returns `STORE_UNAVAILABLE` for create, read and describe. See
+[Buckets](crates/streams-redis/docs/redis.md#buckets) for how to choose the value.
 
 Each Store remembers the last `resend_window` batches that it wrote to a Stream, by request id.
 Until the Stream expires, an append with a remembered request id returns the original offset and
