@@ -492,7 +492,8 @@ pub(crate) fn seeds(count: u64) -> Vec<u64> {
 pub(crate) struct Proxy {
     pub(crate) port: u16,
     hooks: Arc<Hooks>,
-    /// Bytes of the last script call for replay over a new connection.
+    /// Bytes of the last read with a script call. A test sends them again over a new connection, so
+    /// the call must fit in one read.
     last_script: Arc<parking_lot::Mutex<Vec<u8>>>,
     accept: tokio::task::JoinHandle<()>,
 }
@@ -912,7 +913,7 @@ impl Cluster {
         !self.proxies[0].hooks.lose.load(Ordering::SeqCst)
     }
 
-    /// Returns the number of script calls that reached any node.
+    /// Returns the number of script calls that reached the proxy of any node.
     pub(crate) fn scripts(&self) -> usize {
         self.proxies[0].scripts()
     }

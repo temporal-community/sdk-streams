@@ -30,8 +30,8 @@ use tokio::{runtime::Handle, sync::oneshot};
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
 const LAST_PAUSE: Duration = Duration::from_secs(1);
 
-// Redis blocks other commands while a script runs, so a request has at most this many bytes of
-// Records. An append above the limit goes in a separate request.
+// Maximum bytes of encoded Record bodies in a request, because Redis blocks other commands while a
+// script runs. An append above the limit goes in a separate request.
 const REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
 // The script copies the window per append, so its cost grows with both the batch count and the
@@ -107,9 +107,9 @@ pub(crate) struct Queues {
     tries: Tries,
 }
 
-/// The counter that numbers the append requests of a Store, retries included. Redis rejects a
-/// request that arrives after one with a higher number, so a delayed request can't write after a
-/// newer one.
+/// The counter that numbers the append requests of a Store, retries included. For each Stream,
+/// Redis keeps the highest number of the Store for an hour after its last update. During that time
+/// it rejects a request with a lower number, so a delayed request can't write after a newer one.
 struct Tries {
     // Random, since Stores with the same id would share a window and reject each other's requests.
     store: u128,
@@ -180,9 +180,9 @@ impl Queues {
     }
 }
 
-/// Takes the appends of the next request from the front of a queue, and removes the ones whose
-/// futures were dropped. A request has at most `window` and `REQUEST_CALLS` appends, and at most
-/// `REQUEST_BYTES` of Records. A first append above that size goes alone.
+/// Removes the appends whose futures were dropped, then takes the appends of the next request from
+/// the front of the queue. A request has at most `window` appends, `REQUEST_CALLS` appends and
+/// `REQUEST_BYTES` of encoded Record bodies. A first append above that size goes alone.
 fn next_request(waiting: &mut VecDeque<Waiting>, window: NonZeroUsize) -> Vec<Waiting> {
     waiting.retain(|call| !call.gone());
     let (mut count, mut bytes) = (0, 0);
@@ -208,7 +208,7 @@ struct Sender {
 impl Sender {
     // Sends the next request after a reply, or after all callers of the current one dropped their
     // futures. In the second case the old request can still reach Redis. If it arrives after the
-    // next one, Redis rejects it by its number.
+    // next one, Redis rejects it as long as it still has the higher number.
     async fn run(self) {
         let settings = &self.link.settings;
         let keys = StreamKeys::new(&settings.key_prefix, settings.buckets, &self.stream_id);
@@ -425,8 +425,8 @@ impl Sender {
             };
             let mut pauses = Pauses::default();
             let written = loop {
-                // Stop retrying when all callers leave so the sender can discard cancelled appends
-                // in the queue even during an outage.
+                // Stop retrying when all callers dropped their futures, so that the sender can go
+                // on with the queue, or stop if it's empty.
                 if request.gone() {
                     break Ok(Tried::Unsent);
                 }
@@ -435,7 +435,14 @@ impl Sender {
                     Err(error) => error,
                 };
                 match pauses.after(error, &self.queues.tries) {
-                    Ok(Some(pause)) => tokio::time::sleep(pause).await,
+                    Ok(Some(pause)) => {
+                        tokio::time::sleep(pause).await;
+                        // The next request starts only after this one, which can take as long as
+                        // an outage. Free the queued batches whose callers dropped their futures.
+                        if let Some(queue) = self.queues.streams.lock().get_mut(&self.stream_id) {
+                            queue.waiting.retain(|call| !call.gone());
+                        }
+                    }
                     Ok(None) => {}
                     Err(error) => break Err(error),
                 }

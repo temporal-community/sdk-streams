@@ -62,8 +62,10 @@ class RedisStreamStore(temporalio.streams.StreamStore):
         """Create a Redis Store.
 
         ``None`` uses the default. Counts and durations must be positive.
-        ``retention`` and ``wait_timeout`` must be at least 1 ms, and
-        ``wait_timeout`` must be more than 100 ms below ``response_timeout``.
+        ``retention`` and ``wait_timeout`` must be at least 1 ms. With
+        ``wait_replicas``, ``response_timeout`` must exceed ``wait_timeout`` by more
+        than 100 ms. A ``wait_timeout`` without ``wait_replicas`` raises
+        ``ValueError``.
 
         Args:
             url: A ``redis://`` or ``rediss://`` URL, or the URLs of some nodes of
@@ -92,9 +94,15 @@ class RedisStreamStore(temporalio.streams.StreamStore):
                 that write to a Stream, to avoid duplicate Records from older
                 Workflow Task attempts.
             resend_window: How many recent batches of each Stream this Store
-                remembers by request id, 16 by default. An append with a remembered
-                request id returns the original offset and adds no Records. A
-                request to Redis has at most this many appends.
+                remembers by request id, 16 by default. Until the Stream expires, an
+                append with a remembered request id returns the original offset and
+                adds no Records. A request to Redis has at most this many appends.
+
+                The Store forgets the batches one hour after the last one that it
+                wrote to the Stream, or the Stream's ``retention`` after it if that
+                is longer. If another Store keeps the Stream from expiring, retrying
+                a client or Activity append after that time can duplicate its
+                Records.
             response_timeout: How long to wait for each Redis response, 5 seconds
                 by default. An append can take longer, since the Store retries it.
             wait_replicas: The number of replicas that must have a write before

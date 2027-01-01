@@ -22,10 +22,7 @@
   different order. Each append gets its own result. During an outage, the Store retries the pending
   appends with the same request keys. Dropping a future stops the retries of its append, but the
   Redis client can still complete a request that it already has.
-- Each append request of a Store has a number that only grows. The script keeps the highest number
-  in one more key of the Stream for an hour, and rejects a request with a lower number. So a delayed
-  request can't write after a newer one. If the counter of a Store is behind that key, the Store
-  retries with a higher number.
+- Each Store numbers its append requests, retries included. For each Stream, the append script keeps the highest number of the Store in a separate key, which expires one hour after its last update. While the key exists, the script rejects a request with a lower number, so a delayed request can write out of order only after the key expires. If the counter of a Store is behind the key, the Store retries with a higher number.
 - Before it writes Records, the append script checks the permissions for the commands that run after
   the first `XADD` of an append.
 - `response_timeout` must exceed `wait.timeout` by more than 100 ms.
