@@ -42,8 +42,8 @@ stay pending until Redis answers. If a caller drops a future, the Store stops re
 The Redis client can still complete a request that it already has.
 
 Each Store numbers its append requests, retries included. For each Stream, Redis keeps the highest
-number of the Store for one hour after its last update. While Redis has that number, it rejects a
-request with a lower one, so a delayed request can't write out of order. After that hour, a delayed
+number of the Store for 24 hours after its last update. While Redis has that number, it rejects a
+request with a lower one, so a delayed request can't write out of order. After that time, a delayed
 request can write out of order. See [Appends](crates/streams-redis/docs/redis.md#appends).
 
 | Option | Default | Use |
@@ -73,12 +73,12 @@ returns `STORE_UNAVAILABLE` for create, read and describe. See
 
 Each Store remembers the last `resend_window` batches that it wrote to a Stream, by request id.
 Until the Stream expires, an append with a remembered request id returns the original offset and
-adds no Records. The Store forgets the batches one hour after the last one, or the Stream's
-`retention` after it if that is longer. An append of another Store extends the lifetime of the
-Stream, but not the time that this Store remembers its batches.
+adds no Records. Redis keeps the request ids of a Store for 24 hours after its last batch, or for
+the Stream's `retention` after it if that is longer.
 
-Retrying a client or Activity append can duplicate its Records if the Store forgot the batch, or if
-another Store gets the retry. For a Workflow append, the Store also skips the Records that are
+Retrying a client or Activity append on another Store can duplicate its Records. The Store's own
+retry can duplicate them only if it can't reach Redis for longer than that time, while another Store
+keeps the Stream from expiring. For a Workflow append, the Store also skips the Records that are
 already written for the same Workflow Task attempt, by this Store or another one.
 
 See the [operator guide](crates/streams-redis/docs/redis.md) for access, persistence and storage.

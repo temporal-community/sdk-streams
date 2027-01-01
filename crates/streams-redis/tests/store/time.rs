@@ -19,7 +19,7 @@ use temporalio_streams_redis::proto::{
 const TOMBSTONE: i64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Minimum time that a Store keeps its window after a write, in ms.
-const WINDOW_KEPT: i64 = 60 * 60 * 1000;
+const WINDOW_KEPT: i64 = 24 * 60 * 60 * 1000;
 
 /// Maximum TTL that a script gets, in ms.
 const MAX_TTL: u128 = 1 << 52;

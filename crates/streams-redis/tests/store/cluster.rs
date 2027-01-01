@@ -174,8 +174,8 @@ async fn a_cluster_resend_of_one_call_writes_once() {
         .map(|record| record.body.clone().unwrap().data);
     assert_eq!(bodies.collect::<Vec<_>>(), [b"a", b"b"]);
     assert_eq!(all.records.last().unwrap().offset, appended.last_offset);
-    // The request number key must share the slot of the Stream for the script to run. It expires an
-    // hour after the last request.
+    // The request number key must share the slot of the Stream for the script to run. It expires 24
+    // hours after the last request.
     let [meta, ..] = keys(PREFIX, "s");
     let slot = slot_of(&cluster.nodes[0], &meta).await;
     let node = cluster.node_of(slot);
@@ -189,7 +189,8 @@ async fn a_cluster_resend_of_one_call_writes_once() {
         .query_async(&mut node.admin().await)
         .await
         .unwrap();
-    assert!(0 < left && left <= 60 * 60 * 1000, "{left}");
+    let hour = 60 * 60 * 1000;
+    assert!(23 * hour < left && left <= 24 * hour, "{left}");
 }
 
 async fn cluster_command(node: &Redis, args: &[&str]) -> String {

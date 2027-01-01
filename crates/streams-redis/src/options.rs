@@ -288,8 +288,9 @@ pub struct RedisStoreOptions {
     /// Task attempts.
     pub fence: Fence,
     /// How many recent batches of each Stream this Store remembers by request id. Defaults to 16.
-    /// An append with a remembered request id returns the original offset and writes no Records. A
-    /// request to Redis has at most this many appends.
+    /// An append with a remembered request id returns the original offset and writes no Records.
+    /// Redis keeps the request ids for at least 24 hours after the last batch. A request to Redis
+    /// has at most this many appends.
     pub resend_window: NonZeroUsize,
     /// How long a call waits for Redis to respond, 5 seconds by default and more than zero.
     pub response_timeout: Duration,
