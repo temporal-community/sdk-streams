@@ -402,8 +402,8 @@ impl Sender {
             };
             let mut pauses = Pauses::default();
             let written = loop {
-                // Stop retrying when all callers leave so the sender can discard cancelled appends
-                // in the queue even during an outage.
+                // Stop retrying when all callers dropped their futures, so that the sender can go
+                // on with the queue, or stop if it's empty.
                 if request.gone() {
                     break Ok(Tried::Unsent);
                 }
@@ -412,7 +412,14 @@ impl Sender {
                     Err(error) => error,
                 };
                 match pauses.after(error, &self.queues.tries) {
-                    Ok(Some(pause)) => tokio::time::sleep(pause).await,
+                    Ok(Some(pause)) => {
+                        tokio::time::sleep(pause).await;
+                        // The next request starts only after this one, which can take as long as
+                        // an outage. Free the queued batches whose callers dropped their futures.
+                        if let Some(queue) = self.queues.streams.lock().get_mut(&self.stream_id) {
+                            queue.waiting.retain(|call| !call.gone());
+                        }
+                    }
                     Ok(None) => {}
                     Err(error) => break Err(error),
                 }
