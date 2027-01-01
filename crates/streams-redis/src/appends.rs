@@ -108,7 +108,7 @@ pub(crate) struct Queues {
 }
 
 /// The counter that numbers the append requests of a Store, retries included. For each Stream,
-/// Redis keeps the highest number of the Store for an hour after its last update. During that time
+/// Redis keeps the highest number of the Store for 24 hours after its last update. During that time
 /// it rejects a request with a lower number, so a delayed request can't write after a newer one.
 struct Tries {
     // Random, since Stores with the same id would share a window and reject each other's requests.

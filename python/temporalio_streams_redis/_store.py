@@ -90,10 +90,11 @@ class RedisStreamStore(temporalio.streams.StreamStore):
                 append with a remembered request id returns the original offset and
                 adds no Records. A request to Redis has at most this many appends.
 
-                The Store forgets the batches one hour after the last one that it
-                wrote to the Stream, or the Stream's ``retention`` after it if that
-                is longer. If another Store keeps the Stream from expiring, retrying
-                a client or Activity append after that time can duplicate its
+                Redis keeps the request ids for 24 hours after the last batch that
+                this Store wrote to the Stream, or for the Stream's ``retention``
+                after it if that is longer. If this Store can't reach Redis for
+                longer than that, while another Store keeps the Stream from
+                expiring, its retry of a client or Activity append can duplicate the
                 Records.
             response_timeout: How long to wait for each Redis response, 5 seconds
                 by default. An append can take longer, since the Store retries it.

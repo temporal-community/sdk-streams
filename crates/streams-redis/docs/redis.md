@@ -111,7 +111,7 @@ The script writes the number before anything else. If Redis rejects that write w
 `READONLY`, `MISCONF` or `NOREPLICAS`, the Stream is unchanged. This also applies to a request that
 has only duplicate batches, so its callers wait until a retry succeeds.
 
-The `tries:<store>` key expires one hour after the script last wrote it. This exceeds the default
+The `tries:<store>` key expires 24 hours after the script last wrote it. This exceeds the default
 TCP retransmission timeout on Linux (about 15 minutes). A request that is delayed past the expiry
 can write out of order.
 
@@ -158,13 +158,18 @@ If the Store or the Redis Cluster client retries an append after a lost response
 the request key against this window before fencing. A match returns the original offset, even if a
 newer attempt has written Records. It adds no Records and doesn't extend retention.
 
-Each Store has a separate window for each Stream. It expires one hour after the last batch that the
+Each Store has a separate window for each Stream. It expires 24 hours after the last batch that the
 Store wrote to the Stream, or the Stream's `retention` after it if that is longer. A batch of
 another Store extends the lifetime of the Stream, but not of this window.
 
-Retrying a client or Activity append on another Store, or after the window expires, can duplicate
-its Records. The script recognizes a Workflow append without the window, by its positions within the
-Workflow Task attempt.
+Retrying a client or Activity append on another Store can duplicate its Records. The Store's own
+retry can duplicate them only after its window expires, while the Stream still exists. For example,
+Redis writes a batch and the Store loses the reply. Then the Store can't reach Redis for more than
+24 hours, while another Store keeps the Stream from expiring. With a `retention` above 24 hours,
+that takes an outage longer than the `retention`.
+
+The script recognizes a Workflow append without the window, by its positions within the Workflow
+Task attempt.
 
 ## Producers
 
@@ -233,8 +238,13 @@ Actual costs depend on ids, payloads and Redis configuration.
 | Each further attempt of a Workflow Producer | 64 bytes |
 | Any other Producer | 175 bytes |
 | Window of a Store with 16 batches | 730 bytes |
+| Request number of a Store | 100 bytes |
 | 100-byte Record alone in a batch | 220 bytes |
 | 100-byte Record in a batch of 100 | 120 bytes |
+
+The window and the request number of a Store stay for at least 24 hours after its last write to a
+Stream, even if the Stream's `retention` is shorter. Include them in the memory that you plan for
+many short Streams.
 
 An append rewrites the value of its Producer and the window of its Store, and updates key expiry.
 With the default window, one 100-byte Record adds about 1,820 bytes to AOF and replication.
@@ -258,7 +268,8 @@ Redis supplies the remaining retention time so the client clock need not match i
 Create starts retention. Only an append that writes a new batch restarts it.
 Reads, resends and creates of an existing Stream keep the expiry.
 `:log` and `:producers` expire together. The window of a Store expires with them or sooner, unless
-`retention` is below an hour. Then it can expire after them.
+`retention` is below 24 hours. Then it can expire after them. The request number of a Store expires
+24 hours after its last request, which can also be after them.
 `:meta` remains for another 30 days.
 During that period all calls, including create, return `EXPIRED`.
 After metadata expires, reads return `NOT_FOUND` and create can reuse the id.
@@ -308,8 +319,8 @@ Use separate credentials and key prefixes for applications that must not share S
 
 Every script declares all its keys. During migration, a script with only some keys present returns `TRYAGAIN`.
 This includes a read before the first Record exists, and the first append of a Store to a Stream.
-The key of the request number expires after an idle hour, so the next append of that Store is
-rejected too.
+The key of the request number expires after 24 hours without a request, so the next append of that
+Store is rejected too.
 
 A rejected script writes nothing. A read returns `STORE_UNAVAILABLE` until the migration permits it.
 The Store retries the append, and the other appends to the same Stream wait behind it. Keep

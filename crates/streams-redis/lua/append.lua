@@ -28,9 +28,12 @@ local REQUEST, BATCH = 16, 32
 -- The size of one attempt in the state of a Workflow Producer. It has the attempt key, the first
 -- and the last written position, and the `<ms>` and the `<seq>` of the Record at the last position.
 local WRITTEN = ATTEMPT + 32
--- Keep the request number longer than the usual TCP retransmission timeout. A request that is
--- delayed past the expiry can write out of order.
-local TRY_KEPT = 60 * 60 * 1000
+-- How long Redis keeps the request number of a Store after a request, and the minimum time that it
+-- keeps the window after a write. The Store retries an append until an outage ends, and the retry
+-- must find the batch that it repeats. So this is longer than most outages. It's also longer than
+-- the usual TCP retransmission timeout. A request that is delayed past the expiry can write out of
+-- order.
+local TRY_KEPT = 24 * 60 * 60 * 1000
 
 -- Reject a delayed request if Redis already processed a higher number from this Store. Return the
 -- stored number so the Store can advance its counter.
