@@ -55,7 +55,8 @@ async fn a_null_endpoint_uses_the_host_of_the_seed_that_answered() {
 async fn a_waiting_read_blocks_on_the_node_of_its_stream() {
     let cluster = Cluster::start().await;
     let store = Arc::new(runtime(cluster.options()));
-    // An id with hash tag characters, or one that isn't ASCII, keeps its bucket as the tag.
+    // The hash tag of a key is `<prefix>/<bucket>`, also when the Stream id has braces or
+    // characters that aren't ASCII.
     let characters = ['a', '7', '{', '}', '%', ':', '-', 'é'];
     for seed in seeds(1) {
         let mut rng = Rng::new(seed);
@@ -105,7 +106,7 @@ async fn the_streams_of_a_bucket_share_a_slot_and_buckets_and_prefixes_spread() 
             .query_async(&mut admin)
             .await
             .unwrap();
-        // The meta key, the log, the Producers, the try number and the window of the Store.
+        // The meta key, the log, the Producers, the request number and the window of the Store.
         assert_eq!(written.len(), 5, "{written:?}");
         for key in &written {
             slots.insert(slot_of(node, key).await);

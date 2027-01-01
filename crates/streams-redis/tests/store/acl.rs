@@ -126,7 +126,7 @@ async fn run_roles(producer: &StreamRuntime, reader: &Arc<StreamRuntime>, blocks
     let waiting_reader = reader.clone();
     let read_ahead = tokio::spawn(async move { waiting_reader.read_records(&request).await });
     until_blocked(blocks_on, 1).await;
-    // An append to a Stream with a watch runs every command of a Producer.
+    // With watches on the Stream, the append also runs `ZADD`, `PUBLISH` and `HDEL`.
     watch(&mut admin(blocks_on).await, PREFIX, "s", &NOTIFIERS).await;
     let first = producer.append_no_id(&append("s", &[b"a"])).await.unwrap();
     assert_eq!(

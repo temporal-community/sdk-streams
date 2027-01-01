@@ -177,16 +177,16 @@ first 16 bytes of the SHA-256 of the notifier's id, as for a request key, but in
 hexadecimal. Core's notifier ids are longer than 32 characters, so the raw id doesn't fit. Below, a
 notifier id means this stored form.
 
-`watched` in `:meta` has the ids of the notifiers with a watch that no append followed yet, one
-after the other with no separator. Right before the first `XADD` of a request, the append script
-does this for each id in `watched`:
+The `watched` field of `:meta` has the ids of the notifiers that wait for the next Record of the
+Stream, one after the other with no separator. Immediately before the first `XADD` of a request, the
+append script does this for each id in `watched`:
 
 1. Adds the Stream to the outbox of the bucket. The member is the notifier id followed by the Stream
    id. All members have the score 0, so a notifier can find its Streams with `ZRANGEBYLEX`.
 2. Publishes the bucket number, as decimal text, on the channel `<prefix>:due:<notifier id>`.
 
-The script then removes `watched`. An append that writes no Record, such as a repeated one, leaves
-`watched` as it is.
+The script then removes `watched` and writes the Records. A request with only repeated or rejected
+appends leaves `watched` as it is.
 
 If Redis refuses that first `XADD`, the outbox has a Stream with no new Record. So a notifier must
 check the Stream for a new Record. If its watch still needs one, the notifier must put its id back

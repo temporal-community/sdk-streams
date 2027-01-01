@@ -267,7 +267,8 @@ pub(crate) fn bucket(stream_id: &str) -> u64 {
     u64::from_be_bytes(digest[..8].try_into().unwrap()) % 64
 }
 
-/// Returns the common key prefix for a Stream with the default count of buckets.
+/// Returns the start of each key of a Stream, `<prefix>:{<prefix>/<bucket>}:<id>`, for the default
+/// 64 buckets.
 pub(crate) fn base(prefix: &str, stream_id: &str) -> String {
     format!("{prefix}:{{{prefix}/{}}}:{stream_id}", bucket(stream_id))
 }
