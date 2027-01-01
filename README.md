@@ -39,9 +39,12 @@ appends fail with `STORE_UNAVAILABLE`, and the `StreamRuntime` reports that as `
 
 During an outage, the Store retries the pending appends with the same request keys, so their futures
 stay pending until Redis answers. If a caller drops a future, the Store stops retrying its append.
-The Redis client can still complete a request that it already has. Each request has a number, and
-Redis rejects a request that arrives after one with a higher number from the same Store. So a
-delayed request can't write out of order. See [Appends](crates/streams-redis/docs/redis.md#appends).
+The Redis client can still complete a request that it already has.
+
+Each Store numbers its append requests, retries included. For each Stream, Redis keeps the highest
+number of the Store for one hour after its last update. While Redis has that number, it rejects a
+request with a lower one, so a delayed request can't write out of order. After that hour, a delayed
+request can write out of order. See [Appends](crates/streams-redis/docs/redis.md#appends).
 
 | Option | Default | Use |
 |---|---|---|
@@ -61,10 +64,17 @@ through the `SSL_CERT_FILE` variable, and the Store can't send a client certific
 Counts must be positive. `retention` and `wait.timeout` must be at least 1 ms.
 `response_timeout` must be positive and exceed `wait.timeout` by more than 100 ms.
 A Stream keeps its original retention.
-An append with a request id that is still in the `resend_window` returns the original offset and
-adds no Records. For a Workflow append, the Store also skips the Records that are already written
-for the same Workflow Task attempt. Retrying a client or Activity append on another Store can
-duplicate its Records.
+
+Each Store remembers the last `resend_window` batches that it wrote to a Stream, by request id.
+Until the Stream expires, an append with a remembered request id returns the original offset and
+adds no Records. The Store forgets the batches one hour after the last one, or the Stream's
+`retention` after it if that is longer. An append of another Store extends the lifetime of the
+Stream, but not the time that this Store remembers its batches.
+
+Retrying a client or Activity append can duplicate its Records if the Store forgot the batch, or if
+another Store gets the retry. For a Workflow append, the Store also skips the Records that are
+already written for the same Workflow Task attempt, by this Store or another one.
+
 See the [operator guide](crates/streams-redis/docs/redis.md) for access, persistence and storage.
 
 Workflow code can append to a Stream of this Store, but it can't read one yet.

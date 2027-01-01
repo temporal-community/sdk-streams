@@ -64,10 +64,11 @@ Each Store queues appends by Stream as soon as you call `append_records`. One ta
 Stream sends the queued appends in call order, even across Producers. It waits for Redis to
 reply or for all callers to drop their futures before sending the next request.
 
-Each request is one call of the append script. It has up to `resend_window` appends, so all its
-results are still in the [window of the Store](#the-window-of-a-store) when the Store retries it. It
-also has at most 64 appends, because the script copies the window for each append. A request has up
-to 4 MiB of Records. The Store sends an append above that size in a separate request.
+Each request is one call of the append script. It has up to `resend_window` appends, so that the
+[window of the Store](#the-window-of-a-store) can hold all its batches for a retry. It also has at
+most 64 appends, because the script copies the window for each append. The encoded bodies of the
+Records in a request have up to 4 MiB. The Store sends an append above that size in a separate
+request.
 
 The script returns a result for each append. A rejection such as `FENCED` doesn't stop
 the script. If the rejection leaves a gap in a Workflow Task attempt, the script also
@@ -88,11 +89,13 @@ to it. In a cluster, the client can reconnect and retry for up to `response_time
 
 ### Request order
 
-Each request of a Store has a number, the request number, and a retry gets a higher one. The script
-keeps the highest number of each Store in the `tries:<store>` key of the Stream. If request 8
-reaches Redis before request 7, the script rejects request 7 and writes nothing. If a Redis Cluster
-client sends request 8 again after a lost connection, the number is the same, and the script finds
-the original results in the window.
+Each request of a Store has a number, the request number, and a retry gets a higher one. For each
+Stream, the script keeps the highest number of each Store in the `tries:<store>` key. If request 8
+reaches Redis before request 7 for the same Stream, the script rejects request 7 and writes nothing.
+
+A Redis Cluster client can send request 8 again after a lost connection. The number is the same, so
+the script accepts the request unless the key has a higher number. It returns the original offsets
+of the batches that are still in the window.
 
 A Store in a process that was restored from a snapshot has the id of the original Store, and its
 counter can be behind the number in Redis. The script returns the stored number with the rejection,
@@ -108,9 +111,9 @@ The script writes the number before anything else. If Redis rejects that write w
 `READONLY`, `MISCONF` or `NOREPLICAS`, the Stream is unchanged. This also applies to a request that
 has only duplicate batches, so its callers wait until a retry succeeds.
 
-The key expires one hour after the last request of the Store. This exceeds the default TCP
-retransmission timeout on Linux (about 15 minutes). A request that is delayed past the expiry can
-write out of order.
+The `tries:<store>` key expires one hour after the script last wrote it. This exceeds the default
+TCP retransmission timeout on Linux (about 15 minutes). A request that is delayed past the expiry
+can write out of order.
 
 The counter belongs to the Store, not to the task of a Stream. So the order also holds when the
 Tokio runtime of a task stops and the next append starts a new task. The appends in the queue of the
@@ -155,10 +158,13 @@ If the Store or the Redis Cluster client retries an append after a lost response
 the request key against this window before fencing. A match returns the original offset, even if a
 newer attempt has written Records. It adds no Records and doesn't extend retention.
 
-Each Store has a separate window. It expires an hour after the last batch that the Store wrote to the
-Stream, or `retention` after it if that is longer. Retrying a client or Activity append on another
-Store, or after the window expires, can duplicate its Records. The script recognizes a Workflow
-append without the window, by its positions within the Workflow Task attempt.
+Each Store has a separate window for each Stream. It expires one hour after the last batch that the
+Store wrote to the Stream, or the Stream's `retention` after it if that is longer. A batch of
+another Store extends the lifetime of the Stream, but not of this window.
+
+Retrying a client or Activity append on another Store, or after the window expires, can duplicate
+its Records. The script recognizes a Workflow append without the window, by its positions within the
+Workflow Task attempt.
 
 ## Producers
 
